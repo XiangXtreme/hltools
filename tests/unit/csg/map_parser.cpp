@@ -8,6 +8,22 @@
 
 suite("unit.csg.map_parser")
 {
+    test("map_parser.discards TrenchBroom text notes")
+    {
+        const auto map = csg::parse_map_text(
+            "{\n\"classname\" \"worldspawn\"\n}\n"
+            "{\n\"classname\" \"tb_text_note\"\n"
+            "\"text_utf8\" \"5Lit5paH\"\n"
+            "{\n( 0 0 0 ) ( 128 0 0 ) ( 0 128 0 ) WALL "
+            "[ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1\n}\n}\n"
+            "{\n\"classname\" \"light\"\n\"origin\" \"1 2 3\"\n}\n");
+        require(map.entities.size() == 2);
+        expect(std::strcmp(map.entities[1].value("classname"), "light") == 0);
+        expect(map.brushes.empty());
+        expect(map.sides.empty());
+        expect(map.parsed_entities == 3);
+    }
+
     test("map_parser.applies tool textures and clamps detail settings")
     {
         std::filesystem::path path =

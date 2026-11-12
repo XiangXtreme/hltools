@@ -404,6 +404,7 @@ namespace csg
 
             map_entity entity;
             entity.first_brush = (int)map.brushes.size();
+            const size_t first_side = map.sides.size();
             map.entities.push_back(entity);
             map_entity &current = map.entities.back();
 
@@ -428,6 +429,18 @@ namespace csg
                 if (key == "mapversion")
                     map.map_file_version = std::atoi(value.c_str());
                 set_pair(current, std::move(key), std::move(value));
+            }
+
+            // TrenchBroom text annotations are editor-only, even when compiling a
+            // raw MAP or a project directly. Discard any malformed attached brushes
+            // as well, and preserve source entity numbering for diagnostics.
+            if (std::string(current.value("classname")) == "tb_text_note")
+            {
+                map.brushes.resize((size_t)current.first_brush);
+                map.sides.resize(first_side);
+                map.entities.pop_back();
+                map.parsed_entities++;
+                return true;
             }
 
             const char *origin = current.value("origin");
