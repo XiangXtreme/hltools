@@ -59,6 +59,29 @@ def invoke(command, directory):
     return result.stdout
 
 
+def verify_project_leak_diagnostics(executable, directory):
+    source, project = fixture(directory)
+    leaky = source.read_text(encoding="utf-8").replace(
+        box(-128,128,0,128,144,128), "", 1)
+    assert leaky != source.read_text(encoding="utf-8")
+    with sqlite3.connect(project) as db:
+        db.execute("UPDATE content SET data=? WHERE id='m'", (leaky.encode(),))
+    db.close()
+    output = directory / "diagnostic output" / "漏空.bsp"
+    output.parent.mkdir()
+    output.write_bytes(b"previous BSP")
+    result = subprocess.run(
+        [str(executable), "compile", "--project", str(project), "--map", "room",
+         "--output", str(output), "-fast", "-noclip", "-threads", "2"],
+        cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+    assert result.returncode != 0, result.stdout.decode(errors="replace")
+    assert b"!!! LEAK" in result.stdout, result.stdout.decode(errors="replace")
+    assert output.read_bytes() == b"previous BSP"
+    assert output.with_suffix(".pts").stat().st_size > 0
+    assert output.with_suffix(".lin").is_file()
+    assert not list(directory.glob("hltools-tbproj-*")), "project scratch must be cleaned"
+
+
 def verify_preview_cache(worker, directory, gpu=False):
     source, project = fixture(directory)
     original = source.read_text(encoding="utf-8")
@@ -230,6 +253,10 @@ def main():
         invoke([worker,"compile",map_path,"-fast","-threads","2","-minlight","1"],directory)
         assert not list(directory.glob("hltools-tbproj-*")), "project scratch must be cleaned"
         print("Verified eight lightmap pairs, project cleanup and failure recovery")
+        leak_directory = directory / "leak checks"
+        leak_directory.mkdir()
+        verify_project_leak_diagnostics(worker, leak_directory)
+        print("Verified project leak diagnostics survive scratch cleanup")
         quality_directory = directory / "lighting features"
         quality_directory.mkdir()
         verify_lighting_features(cli, worker, quality_directory)

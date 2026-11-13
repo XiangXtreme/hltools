@@ -138,6 +138,31 @@ namespace tools
                 arguments.push_back(argument.data());
 
             const int result = run_compile((int)arguments.size(), arguments.data());
+            if (result != 0 && logging::had_leak())
+            {
+                // Project inputs are temporary. Preserve leak diagnostics alongside
+                // the requested output before deleting the extracted map.
+                for (const char *extension : {".pts", ".lin"})
+                {
+                    auto source_path = std::filesystem::u8path(input.bsp_path);
+                    source_path.replace_extension(extension);
+                    auto output_path = std::filesystem::u8path(input.output_path);
+                    output_path.replace_extension(extension);
+                    std::error_code copy_error;
+                    if (!std::filesystem::exists(source_path, copy_error))
+                        continue;
+                    if (!output_path.parent_path().empty())
+                        std::filesystem::create_directories(output_path.parent_path(),
+                                                            copy_error);
+                    if (!copy_error)
+                        std::filesystem::copy_file(
+                            source_path, output_path,
+                            std::filesystem::copy_options::overwrite_existing, copy_error);
+                    if (copy_error)
+                        std::fprintf(stderr, "could not preserve leak diagnostic %s: %s\n",
+                                     extension, copy_error.message().c_str());
+                }
+            }
             if (result == 0)
             {
                 std::error_code copy_error;
