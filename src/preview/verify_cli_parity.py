@@ -1,6 +1,7 @@
 """Compare the bundled lightmap worker with the full hltools CLI."""
 
 import argparse
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -166,6 +167,13 @@ def verify_preview_cache(worker, directory, gpu=False):
         assert cached == full, f"relighting must equal a complete bake: {[i for i in range(15) if cached[i] != full[i]]}"
 
     check_edit(original, False)
+    key = Path(str(cache) + ".key")
+    assert hashlib.sha256((directory / "wall.wad").read_bytes()).hexdigest().encode() in key.read_bytes()
+    check_edit(original.replace("255 210 150 300", "120 180 255 500"), True)
+    with (directory / "wall.wad").open("ab") as wad_file:
+        wad_file.write(bytes(2 * 1024 * 1024))
+    check_edit(original, False)
+    assert key.stat().st_size < 8192, "WAD contents must not be copied into the cache key"
     check_edit(original.replace("255 210 150 300", "120 180 255 500"), True)
     check_edit(original.replace('"0 0 80"', '"24 0 70"'), True)
     # A raw origin can be empty while the BSP origin+1 occupant probe is solid.
@@ -205,6 +213,76 @@ def verify_preview_cache(worker, directory, gpu=False):
     output, _ = bake(True, True)
     assert b"preview: reusing geometry" not in output
     print("Verified exact cached relighting, geometry/material invalidation and project resources")
+
+
+def verify_disconnected_light_occupants(worker, directory):
+    source, _ = fixture(directory)
+    brushes = ""
+    for center_x in (-512, 512):
+        for x0, y0, z0, x1, y1, z1 in [
+            (-144,-144,-16,144,144,0), (-144,-144,128,144,144,144),
+            (-144,-144,0,-128,144,128), (128,-144,0,144,144,128),
+            (-128,-144,0,128,-128,128), (-128,128,0,128,144,128),
+        ]:
+            brushes += box(x0 + center_x, y0, z0, x1 + center_x, y1, z1)
+    text = '{\n"classname" "worldspawn"\n"wad" "' + (directory / "wall.wad").as_posix() + '"\n'
+    text += brushes + '}\n'
+    text += '{\n"classname" "info_player_start"\n"origin" "512 0 40"\n}\n'
+    text += '{\n"classname" "light"\n"origin" "-512 0 80"\n"_light" "255 210 150 300"\n}\n'
+    cache = directory / "geometry"
+
+    def bake(use_cache):
+        output = invoke([worker, "compile", source, "-fast", "-noclip", "-threads", "1",
+                         *(["-previewcache", cache] if use_cache else [])], directory)
+        data = source.with_suffix(".bsp").read_bytes()
+        return output, [data[o:o+n] for o,n in
+                        [struct.unpack_from("<ii", data, 4+8*j) for j in range(15)]]
+
+    source.write_text(text, encoding="utf-8")
+    output, _ = bake(True)
+    assert b"preview: reusing geometry" not in output
+    source.write_text(text.replace('"-512 0 80"', '"512 0 80"'), encoding="utf-8")
+    output, cached = bake(True)
+    assert b"preview: reusing geometry" not in output, "a vacated room cannot reuse its old geometry"
+    _, full = bake(False)
+    assert cached[1:] == full[1:], "moving the sole occupant changed BSP geometry"
+    print("Verified a light leaving a disconnected room invalidates geometry")
+
+
+def verify_large_wad_cache(worker, directory):
+    source, _ = fixture(directory)
+    wad = directory / "wall.wad"
+    with wad.open("ab") as file:
+        file.truncate(129 * 1024 * 1024)
+    cache = directory / "geometry"
+    arguments = [worker, "compile", source, "-fast", "-noclip", "-threads", "1",
+                 "-previewcache", cache]
+    assert b"preview: reusing geometry" not in invoke(arguments, directory)
+    assert b"preview: reusing geometry" in invoke(arguments, directory)
+    assert Path(str(cache) + ".key").stat().st_size < 8192
+    print("Verified bounded cache keys and reuse with a WAD larger than 128 MiB")
+
+
+def verify_unicode_worker_paths(worker, directory):
+    source, project = fixture(directory)
+    source = source.rename(directory / "\u5730\u56fe.map")
+    project = project.rename(directory / "\u9879\u76ee.tbproj")
+    cache = directory / "\u7f13\u5b58"
+    invoke([worker, "compile", source, "-fast", "-noclip", "-threads", "1",
+            "-previewcache", cache], directory)
+    assert source.with_suffix(".bsp").is_file()
+    seeded = directory / "\u590d\u5236\u7f13\u5b58"
+    output = invoke([worker, "--seed-preview-cache", cache, seeded, "compile", source,
+                     "-fast", "-noclip", "-threads", "1", "-previewcache", seeded], directory)
+    assert b"preview: reusing geometry" in output
+    destination = directory / "\u8f93\u51fa.bsp"
+    invoke([worker, "compile", "--project", project, "--map", "room", "--output", destination,
+            "-fast", "-noclip", "-threads", "1"], directory)
+    assert destination.is_file()
+    atlas = directory / "\u5149\u7167.bmp"
+    invoke([worker, "lightmap", destination, atlas, "-force"], directory)
+    assert atlas.is_file()
+    print("Verified Unicode MAP, WAD, cache, project and output paths")
 
 
 def verify_lighting_features(cli, worker, directory):
@@ -328,6 +406,16 @@ def main():
         cache_directory = directory / "cache checks"
         cache_directory.mkdir()
         verify_preview_cache(worker, cache_directory)
+        disconnected_directory = directory / "disconnected rooms"
+        disconnected_directory.mkdir()
+        verify_disconnected_light_occupants(worker, disconnected_directory)
+        unicode_directory = directory / "\u4e2d\u6587_\u00e9_\U0001f98a"
+        unicode_directory.mkdir()
+        verify_unicode_worker_paths(worker, unicode_directory)
+        if not args.gpu:
+            large_wad_directory = directory / "large WAD"
+            large_wad_directory.mkdir()
+            verify_large_wad_cache(worker, large_wad_directory)
         if args.gpu:
             gpu_directory = directory / "GPU cache checks"
             gpu_directory.mkdir()

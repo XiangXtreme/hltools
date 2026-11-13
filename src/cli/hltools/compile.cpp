@@ -277,7 +277,7 @@ namespace tools
         preview_cache cache(args.value("-previewcache", ""), source_text, source,
                             csg_options, argc, argv);
         format::map_data map;
-        if (cache.restore(map, source, base))
+        if (cache.restore(map, base))
         {
             csg_options.brush.only_entities = true;
             auto entities = csg::run_csg(std::move(source), csg_options);

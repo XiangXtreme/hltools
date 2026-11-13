@@ -12,6 +12,7 @@
 #include "../common/filesystem.h"
 #include "../common/limits.h"
 #include "../common/log.h"
+#include "../common/sha256.h"
 #include "../common/string_util.h"
 #include "format/bsp/types.h"
 #include "format/wad/archive.h"
@@ -435,20 +436,14 @@ namespace csg
     bool preview_wad_identity(const map_source &map, const wad_build_options &options,
                               std::string &identity)
     {
-        constexpr std::size_t limit = 128 * 1024 * 1024;
         for (const auto &wad : collect_wad_paths(map, options))
         {
             const auto path = resolve_wad_path(wad.path);
-            std::error_code ec;
-            const auto size = std::filesystem::file_size(path, ec);
-            if (ec || size > limit || identity.size() > limit - size)
-                return false;
-            std::vector<byte> bytes;
-            if (!fs::read_all(path, bytes))
+            hashing::sha256_digest digest;
+            if (!hashing::sha256_file(path, digest))
                 return false;
             identity += wad.runtime ? "runtime:" : "embedded:";
-            identity += std::to_string(bytes.size()) + ":";
-            identity.append((const char *)bytes.data(), bytes.size());
+            identity += hashing::to_hex(digest) + "\n";
         }
         return true;
     }

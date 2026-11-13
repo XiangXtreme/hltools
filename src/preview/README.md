@@ -26,11 +26,12 @@ Preview compilation accepts `-previewfastvis` for fast VIS with the normal RAD
 settings, independently of the shared `-fast` option.
 
 Preview compilation accepts `-noclip -previewcache <prefix>`. The editor owns
-this session cache and copies it into each new scratch directory. It contains
-VIS output before RAD mutates the BSP, plus its temporary WAD. Only changes to
-supported point-light photometric properties and valid interior origins can
-reuse geometry; all other MAP text, compiler settings and resolved WAD bytes
-must match exactly. Studio BSP, external hulls and custom invisible-item inputs
-disable reuse. Missing, oversized or unreadable inputs fall back to a complete
-compile. Relighting uses the existing CSG entity replacement, cached visibility
-and complete RAD rather than partially updating the cached geometry.
+this session cache; the worker copies it into each new scratch directory. It
+contains VIS output before RAD mutates the BSP, plus its temporary WAD. Only
+changes to supported point-light photometric properties and origins whose
+occupant probes stay in the same empty BSP leaves can reuse geometry. All other
+MAP text, compiler settings and resolved WAD bytes must match; WAD contents are
+checked with streaming SHA-256. Studio BSP, external hulls and custom
+invisible-item inputs disable reuse. Missing or unreadable inputs fall back to a
+complete compile. Relighting uses the existing CSG entity replacement, cached
+visibility and complete RAD rather than partially updating cached geometry.

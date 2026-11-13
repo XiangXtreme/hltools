@@ -163,6 +163,7 @@ add_library(hltools_common STATIC
     src/common/log.cpp
     src/common/error.cpp
     src/common/filesystem.cpp
+    src/common/sha256.cpp
     src/common/threads.cpp
     src/common/cmdline.cpp
     src/common/direct_clip_io.cpp

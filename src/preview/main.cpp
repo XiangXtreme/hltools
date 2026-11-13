@@ -4,11 +4,13 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
 
 #ifdef _WIN32
+#include <clocale>
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -21,6 +23,20 @@ namespace
 {
 int run_worker(int argc, char **argv)
 {
+    if (argc >= 5 && std::strcmp(argv[1], "--seed-preview-cache") == 0)
+    {
+        // The editor keeps both directories alive until this process exits.
+        // Copying here keeps large BSP/WAD caches off the editor's UI thread.
+        for (const char *suffix : {".bsp", ".key", ".wa_"})
+        {
+            std::error_code ec;
+            std::filesystem::copy_file(
+                std::filesystem::u8path(std::string(argv[2]) + suffix),
+                std::filesystem::u8path(std::string(argv[3]) + suffix),
+                std::filesystem::copy_options::overwrite_existing, ec);
+        }
+        return run_worker(argc - 3, argv + 3);
+    }
     if (argc >= 2 && std::strcmp(argv[1], "compile") == 0)
         return tools::run_compile(argc - 1, argv + 1);
     if (argc >= 2 && std::strcmp(argv[1], "lightmap") == 0)
@@ -53,6 +69,13 @@ bool to_utf8(const wchar_t *argument, std::string &result)
 #ifdef _WIN32
 int wmain(int argc, wchar_t **wide_argv)
 {
+    // Compiler paths use UTF-8 throughout. Keep the numeric locale unchanged:
+    // MAP coordinates and compiler options always use a decimal point.
+    if (!std::setlocale(LC_CTYPE, ".UTF-8"))
+    {
+        std::fprintf(stderr, "error: UTF-8 filesystem locale is unavailable\n");
+        return 1;
+    }
     std::vector<std::string> arguments;
     arguments.reserve(static_cast<std::size_t>(argc));
     for (int i = 0; i < argc; ++i)
