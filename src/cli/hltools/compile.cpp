@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -34,6 +35,17 @@ namespace tools
 {
     namespace
     {
+        std::filesystem::path utf8_path(const std::string &path)
+        {
+#if defined(__cpp_char8_t)
+            const auto text = std::u8string_view{
+                reinterpret_cast<const char8_t *>(path.data()), path.size()};
+            return std::filesystem::path(text);
+#else
+            return std::filesystem::u8path(path);
+#endif
+        }
+
         std::string source_number(float value)
         {
             char buffer[64];
@@ -144,9 +156,9 @@ namespace tools
                 // the requested output before deleting the extracted map.
                 for (const char *extension : {".pts", ".lin"})
                 {
-                    auto source_path = std::filesystem::u8path(input.bsp_path);
+                    auto source_path = utf8_path(input.bsp_path);
                     source_path.replace_extension(extension);
-                    auto output_path = std::filesystem::u8path(input.output_path);
+                    auto output_path = utf8_path(input.output_path);
                     output_path.replace_extension(extension);
                     std::error_code copy_error;
                     if (!std::filesystem::exists(source_path, copy_error))
