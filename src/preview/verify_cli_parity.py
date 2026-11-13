@@ -59,6 +59,86 @@ def invoke(command, directory):
     return result.stdout
 
 
+def verify_project_leak_diagnostics(executable, directory):
+    source, project = fixture(directory)
+    leaky = source.read_text(encoding="utf-8").replace(
+        box(-128,128,0,128,144,128), "", 1)
+    assert leaky != source.read_text(encoding="utf-8")
+    with sqlite3.connect(project) as db:
+        db.execute("UPDATE content SET data=? WHERE id='m'", (leaky.encode(),))
+    db.close()
+    output = directory / "diagnostic output" / "漏空.bsp"
+    output.parent.mkdir()
+    output.write_bytes(b"previous BSP")
+    result = subprocess.run(
+        [str(executable), "compile", "--project", str(project), "--map", "room",
+         "--output", str(output), "-fast", "-noclip", "-threads", "2"],
+        cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+    assert result.returncode != 0, result.stdout.decode(errors="replace")
+    assert b"!!! LEAK" in result.stdout, result.stdout.decode(errors="replace")
+    assert output.read_bytes() == b"previous BSP"
+    assert output.with_suffix(".pts").stat().st_size > 0
+    assert output.with_suffix(".lin").is_file()
+    metadata = output.with_suffix(".leak").read_text().splitlines()
+    assert metadata[0] == "hltools-leak 1"
+    assert len(metadata) == 2 and metadata[1].startswith("hole ")
+    hole = tuple(map(float, metadata[1].split()[1:]))
+    points = output.with_suffix(".pts").read_text().splitlines()
+    # The center of the first ray in the legacy marker is the actual hole.
+    marker_center = tuple(map(float, points[-13 * 49 + 24].split()))
+    assert len(hole) == 3 and all(abs(a - b) < 0.001 for a, b in zip(hole, marker_center))
+    assert not list(directory.glob("hltools-tbproj-*")), "project scratch must be cleaned"
+
+
+def verify_leakonly_metadata(executable, directory):
+    source, project = fixture(directory)
+    original = source.read_text(encoding="utf-8")
+    source.write_text(original.replace(box(-128,128,0,128,144,128), "", 1), encoding="utf-8")
+    result = subprocess.run(
+        [str(executable), "compile", str(source), "-leakonly", "-fast", "-noclip", "-threads", "2"],
+        cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+    assert result.returncode != 0 and b"!!! LEAK" in result.stdout
+    assert source.with_suffix(".leak").read_text().startswith("hltools-leak 1\nhole ")
+    source.write_text(original, encoding="utf-8")
+    invoke([executable, "compile", str(source), "-fast", "-noclip", "-threads", "2"], directory)
+    assert not source.with_suffix(".leak").exists(), "sealed compile must remove stale metadata"
+
+
+def verify_all_leak_markers(executable, directory):
+    source, project = fixture(directory)
+    brushes = ""
+    for center_x in (-512, 512):
+        for x0, y0, z0, x1, y1, z1 in [
+            (-144,-144,-16,144,144,0), (-144,-144,128,144,144,144),
+            (-144,-144,0,-128,144,128), (128,-144,0,144,144,128),
+            (-128,-144,0,128,-128,128), (-128,128,0,-16,144,128),
+            (16,128,0,128,144,128),
+        ]:
+            brushes += box(x0 + center_x, y0, z0, x1 + center_x, y1, z1)
+    text = '{\n"classname" "worldspawn"\n"wad" "' + (directory / "wall.wad").as_posix() + '"\n'
+    text += brushes + '}\n'
+    for center_x in (-512, 512):
+        text += '{\n"classname" "light"\n"origin" "%s 0 40"\n}\n' % center_x
+    source.write_text(text, encoding="utf-8")
+    with sqlite3.connect(project) as db:
+        db.execute("UPDATE content SET data=? WHERE id='m'", (text.encode(),))
+    db.close()
+    output = directory / "project result.bsp"
+    for arguments, result_base in [([source], source),
+                                   (["--project", project, "--map", "room", "--output", output], output)]:
+        result = subprocess.run(
+            [str(executable), "compile", *map(str, arguments), "-allleaks", "-fast", "-noclip", "-threads", "2"],
+            cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+        assert result.returncode != 0 and b"!!! LEAK" in result.stdout
+        lines = result_base.with_suffix(".leak").read_text().splitlines()
+        assert lines[0] == "hltools-leak 1" and len(lines) == 3
+        holes = [tuple(map(float, line.split()[1:])) for line in lines[1:]]
+        assert all(len(hole) == 3 for hole in holes)
+        assert sorted(round(hole[0]) for hole in holes) == [-512, 512]
+        segments = result_base.with_suffix(".lin").read_text().splitlines()
+        assert len(segments) == 2
+
+
 def verify_preview_cache(worker, directory, gpu=False):
     source, project = fixture(directory)
     original = source.read_text(encoding="utf-8")
@@ -230,6 +310,18 @@ def main():
         invoke([worker,"compile",map_path,"-fast","-threads","2","-minlight","1"],directory)
         assert not list(directory.glob("hltools-tbproj-*")), "project scratch must be cleaned"
         print("Verified eight lightmap pairs, project cleanup and failure recovery")
+        leak_directory = directory / "leak checks"
+        leak_directory.mkdir()
+        verify_project_leak_diagnostics(worker, leak_directory)
+        print("Verified project leak diagnostics survive scratch cleanup")
+        leakonly_directory = directory / "leak-only checks"
+        leakonly_directory.mkdir()
+        verify_leakonly_metadata(worker, leakonly_directory)
+        print("Verified leak-only metadata and sealed compile cleanup")
+        all_leaks_directory = directory / "all leaks checks"
+        all_leaks_directory.mkdir()
+        verify_all_leak_markers(worker, all_leaks_directory)
+        print("Verified multiple leak markers for map and project compilation")
         quality_directory = directory / "lighting features"
         quality_directory.mkdir()
         verify_lighting_features(cli, worker, quality_directory)

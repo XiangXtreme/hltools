@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -34,6 +35,17 @@ namespace tools
 {
     namespace
     {
+        std::filesystem::path utf8_path(const std::string &path)
+        {
+#if defined(__cpp_char8_t)
+            const auto text = std::u8string_view{
+                reinterpret_cast<const char8_t *>(path.data()), path.size()};
+            return std::filesystem::path(text);
+#else
+            return std::filesystem::u8path(path);
+#endif
+        }
+
         std::string source_number(float value)
         {
             char buffer[64];
@@ -138,6 +150,31 @@ namespace tools
                 arguments.push_back(argument.data());
 
             const int result = run_compile((int)arguments.size(), arguments.data());
+            if (result != 0 && logging::had_leak())
+            {
+                // Project inputs are temporary. Preserve leak diagnostics alongside
+                // the requested output before deleting the extracted map.
+                for (const char *extension : {".pts", ".lin", ".leak"})
+                {
+                    auto source_path = utf8_path(input.bsp_path);
+                    source_path.replace_extension(extension);
+                    auto output_path = utf8_path(input.output_path);
+                    output_path.replace_extension(extension);
+                    std::error_code copy_error;
+                    if (!std::filesystem::exists(source_path, copy_error))
+                        continue;
+                    if (!output_path.parent_path().empty())
+                        std::filesystem::create_directories(output_path.parent_path(),
+                                                            copy_error);
+                    if (!copy_error)
+                        std::filesystem::copy_file(
+                            source_path, output_path,
+                            std::filesystem::copy_options::overwrite_existing, copy_error);
+                    if (copy_error)
+                        std::fprintf(stderr, "could not preserve leak diagnostic %s: %s\n",
+                                     extension, copy_error.message().c_str());
+                }
+            }
             if (result == 0)
             {
                 std::error_code copy_error;
