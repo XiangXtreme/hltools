@@ -79,7 +79,29 @@ def verify_project_leak_diagnostics(executable, directory):
     assert output.read_bytes() == b"previous BSP"
     assert output.with_suffix(".pts").stat().st_size > 0
     assert output.with_suffix(".lin").is_file()
+    metadata = output.with_suffix(".leak").read_text().splitlines()
+    assert metadata[0] == "hltools-leak 1"
+    assert len(metadata) == 2 and metadata[1].startswith("hole ")
+    hole = tuple(map(float, metadata[1].split()[1:]))
+    points = output.with_suffix(".pts").read_text().splitlines()
+    # The center of the first ray in the legacy marker is the actual hole.
+    marker_center = tuple(map(float, points[-13 * 49 + 24].split()))
+    assert len(hole) == 3 and all(abs(a - b) < 0.001 for a, b in zip(hole, marker_center))
     assert not list(directory.glob("hltools-tbproj-*")), "project scratch must be cleaned"
+
+
+def verify_leakonly_metadata(executable, directory):
+    source, project = fixture(directory)
+    original = source.read_text(encoding="utf-8")
+    source.write_text(original.replace(box(-128,128,0,128,144,128), "", 1), encoding="utf-8")
+    result = subprocess.run(
+        [str(executable), "compile", str(source), "-leakonly", "-fast", "-noclip", "-threads", "2"],
+        cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+    assert result.returncode != 0 and b"!!! LEAK" in result.stdout
+    assert source.with_suffix(".leak").read_text().startswith("hltools-leak 1\nhole ")
+    source.write_text(original, encoding="utf-8")
+    invoke([executable, "compile", str(source), "-fast", "-noclip", "-threads", "2"], directory)
+    assert not source.with_suffix(".leak").exists(), "sealed compile must remove stale metadata"
 
 
 def verify_preview_cache(worker, directory, gpu=False):
@@ -257,6 +279,10 @@ def main():
         leak_directory.mkdir()
         verify_project_leak_diagnostics(worker, leak_directory)
         print("Verified project leak diagnostics survive scratch cleanup")
+        leakonly_directory = directory / "leak-only checks"
+        leakonly_directory.mkdir()
+        verify_leakonly_metadata(worker, leakonly_directory)
+        print("Verified leak-only metadata and sealed compile cleanup")
         quality_directory = directory / "lighting features"
         quality_directory.mkdir()
         verify_lighting_features(cli, worker, quality_directory)

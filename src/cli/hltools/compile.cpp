@@ -154,7 +154,7 @@ namespace tools
             {
                 // Project inputs are temporary. Preserve leak diagnostics alongside
                 // the requested output before deleting the extracted map.
-                for (const char *extension : {".pts", ".lin"})
+                for (const char *extension : {".pts", ".lin", ".leak"})
                 {
                     auto source_path = utf8_path(input.bsp_path);
                     source_path.replace_extension(extension);

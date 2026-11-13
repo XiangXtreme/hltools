@@ -328,8 +328,27 @@ namespace bsp
             }
         }
 
+        // A separate versioned file preserves exact hole positions without
+        // imposing an editor-specific interpretation on the legacy pointfile.
+        void write_leak_metadata(const std::string &filename,
+                                 const std::vector<math::vec3v> &holes)
+        {
+            std::FILE *file = std::fopen(filename.c_str(), "w");
+            if (!file)
+            {
+                logging::warn("couldn't write leak metadata %s", filename.c_str());
+                return;
+            }
+            std::fprintf(file, "hltools-leak 1\n");
+            for (const math::vec3v &hole : holes)
+                std::fprintf(file, "hole %.17g %.17g %.17g\n", (double)hole[0],
+                             (double)hole[1], (double)hole[2]);
+            std::fclose(file);
+        }
+
         // writes the simplified leak line (lin) and pointfile (pts)
-        bool write_leak_files(const std::string &ptsname, const std::string &linname)
+        bool write_leak_files(const std::string &ptsname, const std::string &linname,
+                              const std::string &metadata_name)
         {
             if (g_fill.leaktrail.empty())
                 return false;
@@ -342,6 +361,7 @@ namespace bsp
             std::fclose(pts);
             if (ok)
             {
+                write_leak_metadata(metadata_name, {hole});
                 g_fill.leakexit = hole;
                 g_fill.haveleaktrail = true;
             }
@@ -459,7 +479,7 @@ namespace bsp
         // so sites are merged by proximity of the exit point rather than of the
         // entity
         void survey_leaks(bsp_state &state, const std::string &ptsname,
-                          const std::string &linname)
+                          const std::string &linname, const std::string &metadata_name)
         {
             constexpr vec_t same_hole = 128.0; // holes closer than this are one
             constexpr size_t max_sites = 256;  // bound the per frontier dijkstra
@@ -529,6 +549,10 @@ namespace bsp
 
             std::fclose(lin);
             std::fclose(pts);
+            std::vector<math::vec3v> holes;
+            for (const leak_site &site : g_fill.sites)
+                holes.push_back(site.hole);
+            write_leak_metadata(metadata_name, holes);
         }
 
         void mark_faces_inside_r(node *n)
@@ -775,11 +799,13 @@ namespace bsp
             math::vec3v startpos;
             get_origin_key(state.entities[(size_t)g_fill.hit_occupied], startpos);
             build_shortest_leak_trail(state, g_fill.occupiednode, startpos);
-            write_leak_files(state.base_path + ".pts", state.base_path + ".lin");
+            write_leak_files(state.base_path + ".pts", state.base_path + ".lin",
+                             state.base_path + ".leak");
             // the survey rewrites the same files with every hole's path, so it
             // runs after the single trail and simply supersedes it
             if (state.options.allleaks)
-                survey_leaks(state, state.base_path + ".pts", state.base_path + ".lin");
+                survey_leaks(state, state.base_path + ".pts", state.base_path + ".lin",
+                             state.base_path + ".leak");
         }
 
         if (ret)
@@ -820,6 +846,7 @@ namespace bsp
         {
             std::remove((state.base_path + ".lin").c_str());
             std::remove((state.base_path + ".pts").c_str());
+            std::remove((state.base_path + ".leak").c_str());
         }
 
         // now go back and fill things in

@@ -94,6 +94,9 @@ The new diagnostics point directly at the opening that needs to be fixed.
 
 - The `.pts` pointfile follows the geometrically shortest route from the leaked entity to the outside.
 - The hole is marked with a visible cross and its coordinates are printed.
+- The `.lin` file contains independent path segments. The accompanying `.leak`
+  file records exact hole positions as `hltools-leak 1` followed by one
+  `hole <x> <y> <z>` line per leak, including with `-allleaks`.
 - All leaking hulls are consolidated into one report.
 - `-leakonly` stops immediately after writing the diagnostics.
 

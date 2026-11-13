@@ -17,6 +17,11 @@ The editor supplies MAP/WAD or a frozen project, thread limit and quality and
 reads the existing atlas/manifest output. No separate hltools installation is
 needed. Update this source in hltools and sync the pinned snapshot into TB.
 
+On a leak, the `.lin` file stores independent segment pairs and the companion
+`.leak` file starts with `hltools-leak 1`, followed by `hole <x> <y> <z>` for
+each marked opening. A sealed compile removes stale leak metadata. The legacy
+`.pts` file remains available to other editors.
+
 Preview compilation accepts `-previewfastvis` for fast VIS with the normal RAD
 settings, independently of the shared `-fast` option.
 
