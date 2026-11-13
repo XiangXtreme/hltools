@@ -104,6 +104,41 @@ def verify_leakonly_metadata(executable, directory):
     assert not source.with_suffix(".leak").exists(), "sealed compile must remove stale metadata"
 
 
+def verify_all_leak_markers(executable, directory):
+    source, project = fixture(directory)
+    brushes = ""
+    for center_x in (-512, 512):
+        for x0, y0, z0, x1, y1, z1 in [
+            (-144,-144,-16,144,144,0), (-144,-144,128,144,144,144),
+            (-144,-144,0,-128,144,128), (128,-144,0,144,144,128),
+            (-128,-144,0,128,-128,128), (-128,128,0,-16,144,128),
+            (16,128,0,128,144,128),
+        ]:
+            brushes += box(x0 + center_x, y0, z0, x1 + center_x, y1, z1)
+    text = '{\n"classname" "worldspawn"\n"wad" "' + (directory / "wall.wad").as_posix() + '"\n'
+    text += brushes + '}\n'
+    for center_x in (-512, 512):
+        text += '{\n"classname" "light"\n"origin" "%s 0 40"\n}\n' % center_x
+    source.write_text(text, encoding="utf-8")
+    with sqlite3.connect(project) as db:
+        db.execute("UPDATE content SET data=? WHERE id='m'", (text.encode(),))
+    db.close()
+    output = directory / "project result.bsp"
+    for arguments, result_base in [([source], source),
+                                   (["--project", project, "--map", "room", "--output", output], output)]:
+        result = subprocess.run(
+            [str(executable), "compile", *map(str, arguments), "-allleaks", "-fast", "-noclip", "-threads", "2"],
+            cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+        assert result.returncode != 0 and b"!!! LEAK" in result.stdout
+        lines = result_base.with_suffix(".leak").read_text().splitlines()
+        assert lines[0] == "hltools-leak 1" and len(lines) == 3
+        holes = [tuple(map(float, line.split()[1:])) for line in lines[1:]]
+        assert all(len(hole) == 3 for hole in holes)
+        assert sorted(round(hole[0]) for hole in holes) == [-512, 512]
+        segments = result_base.with_suffix(".lin").read_text().splitlines()
+        assert len(segments) == 2
+
+
 def verify_preview_cache(worker, directory, gpu=False):
     source, project = fixture(directory)
     original = source.read_text(encoding="utf-8")
@@ -283,6 +318,10 @@ def main():
         leakonly_directory.mkdir()
         verify_leakonly_metadata(worker, leakonly_directory)
         print("Verified leak-only metadata and sealed compile cleanup")
+        all_leaks_directory = directory / "all leaks checks"
+        all_leaks_directory.mkdir()
+        verify_all_leak_markers(worker, all_leaks_directory)
+        print("Verified multiple leak markers for map and project compilation")
         quality_directory = directory / "lighting features"
         quality_directory.mkdir()
         verify_lighting_features(cli, worker, quality_directory)
