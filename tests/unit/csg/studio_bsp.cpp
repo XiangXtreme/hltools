@@ -656,4 +656,64 @@ suite("unit.csg.studio_bsp")
         expect(data.surfaces[0].rfind("-1 -1 -1 -1 -1\n-1 -1 -1 -1 -1\n") != std::string::npos);
         expect(data.surfaces[1].rfind("-1 -1 -1 -1 -1\n-1 -1 -1 -1 -1\n") != std::string::npos);
     }
+
+    test("studio_bsp.build_exacthull_hull keeps subdivided coplanar meshes bounded and solid")
+    {
+        std::vector<csg::exacthull_triangle> triangles;
+        auto push_quad = [&](const math::vec3v &a, const math::vec3v &b,
+                             const math::vec3v &c, const math::vec3v &d) {
+            auto add_tri = [&](const math::vec3v &p0, const math::vec3v &p1, const math::vec3v &p2) {
+                csg::exacthull_triangle tri;
+                tri.points[0] = p0;
+                tri.points[1] = p1;
+                tri.points[2] = p2;
+                math::cross(p1 - p0, p2 - p0, tri.normal);
+                if (math::normalize(tri.normal) > 0)
+                    triangles.push_back(tri);
+            };
+            add_tri(a, b, c);
+            add_tri(a, c, d);
+        };
+        // Subdivided box [-64, 64] x [-64, 64] x [-32, 32] with coplanar facets
+        // and bevels, matching studio meshes that share many fragment planes.
+        const int steps = 4;
+        for (int i = 0; i < steps; i++)
+            for (int j = 0; j < steps; j++)
+            {
+                const vec_t x0 = -64 + 128.0 * i / steps;
+                const vec_t x1 = -64 + 128.0 * (i + 1) / steps;
+                const vec_t y0 = -64 + 128.0 * j / steps;
+                const vec_t y1 = -64 + 128.0 * (j + 1) / steps;
+                const vec_t z0 = -32 + 64.0 * j / steps;
+                const vec_t z1 = -32 + 64.0 * (j + 1) / steps;
+                push_quad({x0, y0, 32}, {x1, y0, 32}, {x1, y1, 32}, {x0, y1, 32});
+                push_quad({x0, y1, -32}, {x1, y1, -32}, {x1, y0, -32}, {x0, y0, -32});
+                push_quad({x0, -64, z0}, {x1, -64, z0}, {x1, -64, z1}, {x0, -64, z1});
+                push_quad({x1, 64, z0}, {x0, 64, z0}, {x0, 64, z1}, {x1, 64, z1});
+                push_quad({-64, x1, z0}, {-64, x0, z0}, {-64, x0, z1}, {-64, x1, z1});
+                push_quad({64, x0, z0}, {64, x1, z0}, {64, x1, z1}, {64, x0, z1});
+            }
+
+        const math::vec3v half{16, 16, 36};
+        const auto tree = csg::build_exacthull_hull(triangles, half, false);
+        require(tree.valid);
+        expect(tree.nodes.size() > 0);
+        expect(tree.nodes.size() < 2000);
+
+        auto point_contents = [&](const math::vec3v &pt) {
+            int node = tree.head;
+            while (node >= 0)
+            {
+                const auto &n = tree.nodes[(size_t)node];
+                const auto &p = tree.planes[(size_t)n.plane];
+                const vec_t d = math::dot(pt, p.normal) - p.dist;
+                node = d >= 0 ? n.front : n.back;
+            }
+            return node;
+        };
+        expect(point_contents({0, 0, 0}) == -2);
+        expect(point_contents({79, 60, 67}) == -2);
+        expect(point_contents({81, 0, 0}) == -1);
+        expect(point_contents({0, 0, 69}) == -1);
+    }
 }

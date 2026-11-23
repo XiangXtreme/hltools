@@ -54,14 +54,23 @@ namespace csg
             plane_mask used;
         };
 
+        struct fragment_projected_point
+        {
+            size_t index;
+            vec_t x, y;
+        };
+
         struct fragment_split_scratch
         {
             std::vector<vec_t> side;
             std::vector<size_t> neg_indices;
             std::vector<size_t> pos_indices;
+            std::vector<size_t> face_indices;
+            std::vector<fragment_projected_point> face_projected;
+            std::vector<fragment_projected_point> face_hull;
+            std::vector<std::pair<size_t, size_t>> crossing_edges;
             point_list cuts;
             std::vector<fragment::plane_mask> cut_incidence;
-            std::vector<std::pair<std::tuple<long long, long long, long long>, size_t>> vertex_lookup;
             point_list merged_vertices;
             std::vector<fragment::plane_mask> merged_incidence;
         };
@@ -90,17 +99,6 @@ namespace csg
             return word < mask.size() && (mask[word] & (uint64_t(1) << (plane % 64))) != 0;
         }
 
-        int fragment_mask_popcount(uint64_t value)
-        {
-            int result = 0;
-            while (value)
-            {
-                value &= value - 1;
-                result++;
-            }
-            return result;
-        }
-
         int fragment_mask_first_bit(uint64_t value)
         {
             int result = 0;
@@ -122,16 +120,6 @@ namespace csg
         {
             if (destination.size() < source.size()) destination.resize(source.size(), 0);
             for (size_t i = 0; i < source.size(); i++) destination[i] |= source[i];
-        }
-
-        int fragment_mask_common_count(const fragment_plane_mask &a,
-                                       const fragment_plane_mask &b)
-        {
-            const size_t words = std::min(a.size(), b.size());
-            int count = 0;
-            for (size_t i = 0; i < words; i++)
-                count += fragment_mask_popcount(a[i] & b[i]);
-            return count;
         }
 
         void fragment_mask_intersection_into(fragment_plane_mask &result,
@@ -574,36 +562,33 @@ namespace csg
             return triangles;
         }
 
+        bool boundary_geometric_edge(const point_list &vertices, size_t a, size_t b);
+
         void merge_vertices(point_list &vertices, std::vector<fragment_plane_mask> &incidence,
                             fragment_split_scratch &scratch)
         {
             auto &new_vertices = scratch.merged_vertices;
             auto &new_incidence = scratch.merged_incidence;
-            auto &lookup = scratch.vertex_lookup;
             new_vertices.clear();
             new_incidence.clear();
-            lookup.clear();
             new_vertices.reserve(vertices.size());
             new_incidence.reserve(incidence.size());
-            lookup.reserve(vertices.size());
-            const vec_t step = fragment_epsilon * 4;
+            constexpr vec_t snap = (vec_t)1e-5;
             for (size_t i = 0; i < vertices.size(); i++)
             {
-                auto key = std::make_tuple((long long)std::llround(vertices[i].x / step),
-                                           (long long)std::llround(vertices[i].y / step),
-                                           (long long)std::llround(vertices[i].z / step));
-                size_t found = lookup.size();
-                for (size_t j = 0; j < lookup.size(); j++)
+                size_t found = new_vertices.size();
+                for (size_t j = 0; j < new_vertices.size(); j++)
                 {
-                    if (lookup[j].first == key)
+                    if (std::fabs(vertices[i].x - new_vertices[j].x) <= snap
+                        && std::fabs(vertices[i].y - new_vertices[j].y) <= snap
+                        && std::fabs(vertices[i].z - new_vertices[j].z) <= snap)
                     {
-                        found = lookup[j].second;
+                        found = j;
                         break;
                     }
                 }
-                if (found == lookup.size())
+                if (found == new_vertices.size())
                 {
-                    lookup.emplace_back(key, new_vertices.size());
                     new_vertices.push_back(vertices[i]);
                     new_incidence.push_back(std::move(incidence[i]));
                 }
@@ -616,7 +601,125 @@ namespace csg
             incidence.swap(new_incidence);
         }
 
+        void collect_fragment_crossing_edges(const fragment &input,
+                                             const plane_table &planes,
+                                             const std::vector<vec_t> &side,
+                                             fragment_split_scratch &scratch)
+        {
+            auto &edges = scratch.crossing_edges;
+            edges.clear();
+            auto &indices = scratch.face_indices;
+            auto &points = scratch.face_projected;
+            auto &hull = scratch.face_hull;
+
+            auto crosses = [&](size_t a, size_t b) {
+                return (side[a] < -fragment_epsilon && side[b] > fragment_epsilon)
+                       || (side[b] < -fragment_epsilon && side[a] > fragment_epsilon);
+            };
+
+            for (size_t word_index = 0; word_index < input.sides.size(); word_index++)
+            {
+                uint64_t bits = input.sides[word_index];
+                while (bits)
+                {
+                    const int bit = fragment_mask_first_bit(bits);
+                    const int face_pid = (int)(word_index * 64 + bit);
+                    bits &= bits - 1;
+                    if (face_pid < 0 || (size_t)face_pid >= planes.values.size())
+                        continue;
+
+                    indices.clear();
+                    bool has_neg = false;
+                    bool has_pos = false;
+                    for (size_t k = 0; k < input.vertices.size(); k++)
+                    {
+                        if (!fragment_mask_test(input.incidence[k], face_pid))
+                            continue;
+                        indices.push_back(k);
+                        has_neg |= side[k] < -fragment_epsilon;
+                        has_pos |= side[k] > fragment_epsilon;
+                    }
+                    if (!has_neg || !has_pos || indices.size() < 3)
+                        continue;
+
+                    const math::vec3v &normal = planes.values[(size_t)face_pid].normal;
+                    const math::vec3v ref = std::fabs(normal.z) < (vec_t)0.9
+                        ? math::vec3v{0, 0, 1} : math::vec3v{1, 0, 0};
+                    math::vec3v u;
+                    math::cross(ref, normal, u);
+                    if (math::normalize(u) == 0)
+                        continue;
+                    math::vec3v v;
+                    math::cross(normal, u, v);
+
+                    points.clear();
+                    points.reserve(indices.size());
+                    const auto origin = input.vertices[indices[0]];
+                    for (size_t idx : indices)
+                    {
+                        const auto delta = input.vertices[idx] - origin;
+                        points.push_back({idx, math::dot(delta, u), math::dot(delta, v)});
+                    }
+                    std::sort(points.begin(), points.end(),
+                              [](const fragment_projected_point &a, const fragment_projected_point &b) {
+                                  return a.x < b.x || (a.x == b.x && a.y < b.y);
+                              });
+                    auto cross2 = [](const fragment_projected_point &o,
+                                     const fragment_projected_point &a,
+                                     const fragment_projected_point &b) {
+                        return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+                    };
+                    hull.clear();
+                    for (const auto &pt : points)
+                    {
+                        while (hull.size() >= 2
+                               && cross2(hull[hull.size() - 2], hull.back(), pt) <= (vec_t)1e-9)
+                            hull.pop_back();
+                        hull.push_back(pt);
+                    }
+                    const size_t lower = hull.size();
+                    for (size_t i = points.size(); i-- > 0;)
+                    {
+                        const auto &pt = points[i];
+                        while (hull.size() > lower
+                               && cross2(hull[hull.size() - 2], hull.back(), pt) <= (vec_t)1e-9)
+                            hull.pop_back();
+                        hull.push_back(pt);
+                    }
+                    if (hull.size() > 1)
+                        hull.pop_back();
+                    if (hull.size() < 2)
+                        continue;
+                    for (size_t i = 0; i < hull.size(); i++)
+                    {
+                        size_t a = hull[i].index;
+                        size_t b = hull[(i + 1) % hull.size()].index;
+                        if (a == b || !crosses(a, b))
+                            continue;
+                        if (a > b) std::swap(a, b);
+                        edges.emplace_back(a, b);
+                    }
+                }
+            }
+
+            if (!edges.empty())
+            {
+                std::sort(edges.begin(), edges.end());
+                edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+                return;
+            }
+
+            for (size_t i : scratch.neg_indices)
+                for (size_t j : scratch.pos_indices)
+                {
+                    if (!boundary_geometric_edge(input.vertices, i, j))
+                        continue;
+                    edges.emplace_back(std::min(i, j), std::max(i, j));
+                }
+        }
+
         void split_fragment(fragment &input, int pid, const direct_clip::plane &plane,
+                            const plane_table &planes,
                             fragment_split_scratch &scratch,
                             std::vector<fragment> &front_out,
                             std::vector<fragment> &back_out)
@@ -654,22 +757,23 @@ namespace csg
                     pos_indices.push_back(i);
             }
 
+            collect_fragment_crossing_edges(input, planes, side, scratch);
+
             auto &cuts = scratch.cuts;
             auto &cut_incidence = scratch.cut_incidence;
             cuts.clear();
             cut_incidence.clear();
-            for (size_t i : neg_indices)
-                for (size_t j : pos_indices)
-                {
-                    if (fragment_mask_common_count(input.incidence[i], input.incidence[j]) < 2)
-                        continue;
-                    vec_t t = side[i] / (side[i] - side[j]);
-                    cuts.push_back(input.vertices[i] + (input.vertices[j] - input.vertices[i]) * t);
-                    fragment_plane_mask inc;
-                    fragment_mask_intersection_into(inc, input.incidence[i], input.incidence[j]);
-                    fragment_mask_set(inc, pid);
-                    cut_incidence.push_back(std::move(inc));
-                }
+            for (const auto &edge : scratch.crossing_edges)
+            {
+                const size_t i = edge.first;
+                const size_t j = edge.second;
+                vec_t t = side[i] / (side[i] - side[j]);
+                cuts.push_back(input.vertices[i] + (input.vertices[j] - input.vertices[i]) * t);
+                fragment_plane_mask inc;
+                fragment_mask_intersection_into(inc, input.incidence[i], input.incidence[j]);
+                fragment_mask_set(inc, pid);
+                cut_incidence.push_back(std::move(inc));
+            }
 
             for (int which = 0; which < 2; which++)
             {
@@ -798,7 +902,7 @@ namespace csg
             back.reserve((size_t)best_back_count + (size_t)best_cut_count);
             const auto &p = planes.values[(size_t)best];
             for (auto &f : fragments)
-                split_fragment(f, best, p, scratch.split_scratch, front, back);
+                split_fragment(f, best, p, planes, scratch.split_scratch, front, back);
             fragments.clear();
             fragments.shrink_to_fit();
 
