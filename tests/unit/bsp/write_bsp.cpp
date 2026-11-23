@@ -145,3 +145,40 @@ test("write_bsp deduplicates direct surface planes across hulls and models")
                    bsp::contents_empty);
         }
 }
+
+test("write_bsp merges identical direct surface clipnodes when optimization is enabled")
+{
+    const auto root = test_support::scratch_directory("bsp_direct_surface_clipnode_merge");
+    format::map_data map;
+    map.models.resize(3);
+    format::dclipnode_t world = {};
+    world.children[0] = world.children[1] = bsp::contents_empty;
+    map.clipnodes.push_back(world);
+
+    bsp::bsp_state state;
+    state.map = &map;
+    state.base_path = (root / "output").string();
+    state.options.noopt = false;
+    state.options.nobrink = true;
+
+    state.surface_clips.resize(3);
+    for (size_t m = 1; m <= 2; m++)
+    {
+        auto &direct = state.surface_clips[m];
+        direct.hulls[1] = box_tree(6);
+        direct.hulls[3] = box_tree(6);
+        direct.valid = true;
+    }
+
+    bsp::finish_bsp_file(state);
+    expect(map.planes.size() == 6);
+    expect(map.clipnodes.size() == 7);
+    for (size_t m = 1; m <= 2; m++)
+        for (int hull = 1; hull <= 3; hull++)
+        {
+            expect(engine_contents(map, map.models[m].headnode[hull], {0, 0, 0}) ==
+                   bsp::contents_solid);
+            expect(engine_contents(map, map.models[m].headnode[hull], {-11, 0, 0}) ==
+                   bsp::contents_empty);
+        }
+}

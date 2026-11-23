@@ -855,11 +855,11 @@ namespace csg
             // Match brushbsp.py's bounded splitter survey.  Without this cap
             // a large terrain shell spends most of its time scoring every
             // historical facet plane at every recursive cell.
-            if (candidates.size() > 12)
+            if (candidates.size() > 24)
             {
                 std::mt19937 rng(0x5eedu + (unsigned)depth);
                 std::shuffle(candidates.begin(), candidates.end(), rng);
-                candidates.resize(12);
+                candidates.resize(24);
             }
 
             int best = -1;
@@ -882,7 +882,7 @@ namespace csg
                     else if (minv >= -fragment_epsilon) front++;
                     else cut++;
                 }
-                int score = 5 * cut + std::abs(front - back);
+                int score = 3 * cut + std::abs(front - back);
                 if (score < best_score)
                 {
                     best_score = score;

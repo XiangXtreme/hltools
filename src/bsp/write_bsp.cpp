@@ -956,6 +956,17 @@ namespace bsp
                 return idx;
             };
 
+            clipnode_map surface_clipnode_map;
+            if (!state.options.noopt && !state.options.noclipnodemerge)
+            {
+                for (int i = 0; i < (int)map.clipnodes.size(); i++)
+                {
+                    const auto &cn = map.clipnodes[(size_t)i];
+                    surface_clipnode_map.emplace(
+                        make_clipnode_key(cn.planenum, cn.children[0], cn.children[1]), i);
+                }
+            }
+
             for (size_t model_index = 0; model_index < state.surface_clips.size(); model_index++)
             {
                 const direct_clip::model &direct = state.surface_clips[model_index];
@@ -966,40 +977,122 @@ namespace bsp
                     if (!tree.valid || tree.head < 0) return tree.head;
                     std::vector<int> mapped_planes(tree.planes.size(), -1);
                     std::vector<bool> flip_plane(tree.planes.size(), false);
-
-                    const int node_base = (int)map.clipnodes.size();
-                    if (map.clipnodes.size() > (size_t)limits::max_map_clipnodes
-                        || tree.nodes.size() > (size_t)limits::max_map_clipnodes - map.clipnodes.size())
-                        err::fatal("direct surface collision exceeds %d clipnodes", limits::max_map_clipnodes);
-                    map.clipnodes.resize(map.clipnodes.size() + tree.nodes.size());
                     for (size_t i = 0; i < tree.nodes.size(); i++)
                     {
-                        const direct_clip::node &source = tree.nodes[i];
-                        if (source.plane < 0 || (size_t)source.plane >= tree.planes.size())
+                        const int plane_idx = tree.nodes[i].plane;
+                        if (plane_idx < 0 || (size_t)plane_idx >= tree.planes.size())
                             err::fatal("invalid direct surface plane index");
-                        int &planenum = mapped_planes[(size_t)source.plane];
-                        if (planenum < 0)
+                        if (mapped_planes[(size_t)plane_idx] < 0)
                         {
                             bool flip = false;
-                            planenum = intern_plane(tree.planes[(size_t)source.plane], flip);
-                            flip_plane[(size_t)source.plane] = flip;
-                        }
-                        format::dclipnode_t &out = map.clipnodes[(size_t)node_base + i];
-                        out.planenum = planenum;
-                        if (out.planenum < 0 || out.planenum >= limits::max_map_planes)
-                            err::fatal("invalid direct surface plane index");
-                        const int children[2] = {source.front, source.back};
-                        const bool flip = flip_plane[(size_t)source.plane];
-                        for (int side = 0; side < 2; side++)
-                        {
-                            int child = children[flip ? 1 - side : side];
-                            if (child >= 0) child += node_base;
-                            if (child >= limits::max_map_clipnodes)
-                                err::fatal("direct surface collision exceeds %d clipnodes", limits::max_map_clipnodes);
-                            out.children[side] = (short)child;
+                            mapped_planes[(size_t)plane_idx] =
+                                intern_plane(tree.planes[(size_t)plane_idx], flip);
+                            flip_plane[(size_t)plane_idx] = flip;
                         }
                     }
-                    return node_base + tree.head;
+
+                    if (state.options.noopt || state.options.noclipnodemerge)
+                    {
+                        const int node_base = (int)map.clipnodes.size();
+                        if (map.clipnodes.size() > (size_t)limits::max_map_clipnodes
+                            || tree.nodes.size() > (size_t)limits::max_map_clipnodes - map.clipnodes.size())
+                            err::fatal("direct surface collision exceeds %d clipnodes", limits::max_map_clipnodes);
+                        map.clipnodes.resize(map.clipnodes.size() + tree.nodes.size());
+                        for (size_t i = 0; i < tree.nodes.size(); i++)
+                        {
+                            const direct_clip::node &source = tree.nodes[i];
+                            const int planenum = mapped_planes[(size_t)source.plane];
+                            format::dclipnode_t &out = map.clipnodes[(size_t)node_base + i];
+                            out.planenum = planenum;
+                            if (out.planenum < 0 || out.planenum >= limits::max_map_planes)
+                                err::fatal("invalid direct surface plane index");
+                            const int children[2] = {source.front, source.back};
+                            const bool flip = flip_plane[(size_t)source.plane];
+                            for (int side = 0; side < 2; side++)
+                            {
+                                int child = children[flip ? 1 - side : side];
+                                if (child >= 0) child += node_base;
+                                if (child >= limits::max_map_clipnodes)
+                                    err::fatal("direct surface collision exceeds %d clipnodes", limits::max_map_clipnodes);
+                                out.children[side] = (short)child;
+                            }
+                        }
+                        return node_base + tree.head;
+                    }
+
+                    // Emit bottom-up so identical clipnode subtrees across hulls
+                    // and models collapse into the existing map clipnode table.
+                    std::vector<int> remapped(tree.nodes.size(), -1);
+                    std::vector<uint8_t> state_flags(tree.nodes.size(), 0);
+                    struct stack_frame
+                    {
+                        int node;
+                        bool expanded;
+                    };
+                    std::vector<stack_frame> stack;
+                    stack.push_back({tree.head, false});
+                    while (!stack.empty())
+                    {
+                        auto [cur, expanded] = stack.back();
+                        stack.pop_back();
+                        if (cur < 0) continue;
+                        if ((size_t)cur >= tree.nodes.size())
+                            err::fatal("invalid direct surface clipnode index");
+                        if (state_flags[(size_t)cur] == 2) continue;
+                        const direct_clip::node &source = tree.nodes[(size_t)cur];
+                        if (!expanded)
+                        {
+                            if (state_flags[(size_t)cur] == 1)
+                                err::fatal("cyclic direct surface clipnode tree");
+                            state_flags[(size_t)cur] = 1;
+                            stack.push_back({cur, true});
+                            if (source.back >= 0 && state_flags[(size_t)source.back] != 2)
+                                stack.push_back({source.back, false});
+                            if (source.front >= 0 && state_flags[(size_t)source.front] != 2)
+                                stack.push_back({source.front, false});
+                            continue;
+                        }
+
+                        const int planenum = mapped_planes[(size_t)source.plane];
+                        const bool flip = flip_plane[(size_t)source.plane];
+                        const int raw_children[2] = {source.front, source.back};
+                        int children[2];
+                        for (int side = 0; side < 2; side++)
+                        {
+                            const int raw = raw_children[flip ? 1 - side : side];
+                            children[side] = raw >= 0 ? remapped[(size_t)raw] : raw;
+                        }
+
+                        int result = -1;
+                        if (children[0] == children[1])
+                        {
+                            result = children[0];
+                        }
+                        else
+                        {
+                            const clipnode_key key = make_clipnode_key(planenum, children[0], children[1]);
+                            const auto found = surface_clipnode_map.find(key);
+                            if (found != surface_clipnode_map.end())
+                            {
+                                result = found->second;
+                            }
+                            else
+                            {
+                                if (map.clipnodes.size() >= (size_t)limits::max_map_clipnodes)
+                                    err::fatal("direct surface collision exceeds %d clipnodes", limits::max_map_clipnodes);
+                                result = (int)map.clipnodes.size();
+                                format::dclipnode_t cn;
+                                cn.planenum = planenum;
+                                cn.children[0] = (short)children[0];
+                                cn.children[1] = (short)children[1];
+                                map.clipnodes.push_back(cn);
+                                surface_clipnode_map.emplace(key, result);
+                            }
+                        }
+                        remapped[(size_t)cur] = result;
+                        state_flags[(size_t)cur] = 2;
+                    }
+                    return remapped[(size_t)tree.head];
                 };
 
                 int standing = append_tree(direct.hulls[1]);
