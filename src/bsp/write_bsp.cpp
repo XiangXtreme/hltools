@@ -4,10 +4,12 @@
 #include <array>
 #include <cfloat>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <map>
 #include <numeric>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 
 #include "../common/binary.h"
@@ -891,6 +893,69 @@ namespace bsp
         {
             if (state.surface_clips.empty()) return;
             format::map_data &map = *state.map;
+
+            std::unordered_map<std::int64_t, std::vector<int>> plane_buckets;
+            auto bucket_for = [](vec_t dist) -> std::int64_t {
+                return (std::int64_t)std::llround(std::fabs(dist) * 100.0);
+            };
+            plane_buckets.reserve(state.planes.size());
+            for (int i = 0; i < (int)state.planes.size(); i++)
+            {
+                const plane &existing = state.planes[(size_t)i];
+                if (existing.type < 3 && existing.normal[existing.type] < 0)
+                    continue;
+                plane_buckets[bucket_for(existing.dist)].push_back(i);
+            }
+
+            auto intern_plane = [&](const direct_clip::plane &source, bool &flip_out) -> int {
+                plane p;
+                p.normal = source.normal;
+                p.dist = source.dist;
+                p.type = (int)math::type_for_normal(p.normal);
+                flip_out = p.type < 3 && p.normal[p.type] < 0;
+                if (flip_out)
+                {
+                    p.normal = -p.normal;
+                    p.dist = -p.dist;
+                }
+
+                constexpr vec_t norm_eps = (vec_t)1e-6;
+                constexpr vec_t dist_eps = (vec_t)1e-5;
+                const std::int64_t base_bucket = bucket_for(p.dist);
+                for (std::int64_t delta = -1; delta <= 1; delta++)
+                {
+                    const auto it = plane_buckets.find(base_bucket + delta);
+                    if (it == plane_buckets.end()) continue;
+                    for (int idx : it->second)
+                    {
+                        const plane &cand = state.planes[(size_t)idx];
+                        if (std::fabs(cand.dist - p.dist) <= dist_eps
+                            && std::fabs(cand.normal[0] - p.normal[0]) <= norm_eps
+                            && std::fabs(cand.normal[1] - p.normal[1]) <= norm_eps
+                            && std::fabs(cand.normal[2] - p.normal[2]) <= norm_eps)
+                        {
+                            return idx;
+                        }
+                        if (p.type >= 3 && cand.type >= 3
+                            && std::fabs(cand.dist + p.dist) <= dist_eps
+                            && std::fabs(cand.normal[0] + p.normal[0]) <= norm_eps
+                            && std::fabs(cand.normal[1] + p.normal[1]) <= norm_eps
+                            && std::fabs(cand.normal[2] + p.normal[2]) <= norm_eps)
+                        {
+                            flip_out = !flip_out;
+                            return idx;
+                        }
+                    }
+                }
+
+                if (state.planes.size() >= (size_t)limits::max_map_planes)
+                    err::fatal("direct surface collision exceeds %d planes", limits::max_map_planes);
+                const int idx = (int)state.planes.size();
+                state.planes.push_back(p);
+                plane_buckets[base_bucket].push_back(idx);
+                return idx;
+            };
+
             for (size_t model_index = 0; model_index < state.surface_clips.size(); model_index++)
             {
                 const direct_clip::model &direct = state.surface_clips[model_index];
@@ -899,39 +964,8 @@ namespace bsp
 
                 auto append_tree = [&](const direct_clip::tree &tree) -> int {
                     if (!tree.valid || tree.head < 0) return tree.head;
-                    const int plane_base = (int)state.planes.size();
-                    if (state.planes.size() > (size_t)limits::max_map_planes
-                        || tree.planes.size() > ((size_t)limits::max_map_planes - state.planes.size()) / 2)
-                        err::fatal("direct surface collision exceeds %d planes", limits::max_map_planes);
-                    std::vector<bool> flip_axial;
-                    flip_axial.reserve(tree.planes.size());
-                    // GoldSrc stores axial planes by axis type and distance;
-                    // the sign of the normal is not represented in the
-                    // runtime plane test.  Always encode these planes with a
-                    // positive axis normal and swap the children when the
-                    // source tree used the opposite orientation.  This is
-                    // required for large terrain trees as well as small
-                    // closed-room trees.
-                    for (const auto &source : tree.planes)
-                    {
-                        plane p;
-                        p.normal = source.normal;
-                        p.dist = source.dist;
-                        p.type = (int)math::type_for_normal(p.normal);
-                        const bool flip = p.type < 3 && p.normal[p.type] < 0;
-                        flip_axial.push_back(flip);
-                        if (flip)
-                        {
-                            p.normal = -p.normal;
-                            p.dist = -p.dist;
-                        }
-                        state.planes.push_back(p);
-                        plane opposite = p;
-                        opposite.normal = -opposite.normal;
-                        opposite.dist = -opposite.dist;
-                        opposite.type = (int)math::type_for_normal(opposite.normal);
-                        state.planes.push_back(opposite);
-                    }
+                    std::vector<int> mapped_planes(tree.planes.size(), -1);
+                    std::vector<bool> flip_plane(tree.planes.size(), false);
 
                     const int node_base = (int)map.clipnodes.size();
                     if (map.clipnodes.size() > (size_t)limits::max_map_clipnodes
@@ -941,16 +975,23 @@ namespace bsp
                     for (size_t i = 0; i < tree.nodes.size(); i++)
                     {
                         const direct_clip::node &source = tree.nodes[i];
+                        if (source.plane < 0 || (size_t)source.plane >= tree.planes.size())
+                            err::fatal("invalid direct surface plane index");
+                        int &planenum = mapped_planes[(size_t)source.plane];
+                        if (planenum < 0)
+                        {
+                            bool flip = false;
+                            planenum = intern_plane(tree.planes[(size_t)source.plane], flip);
+                            flip_plane[(size_t)source.plane] = flip;
+                        }
                         format::dclipnode_t &out = map.clipnodes[(size_t)node_base + i];
-                        out.planenum = plane_base + source.plane * 2;
+                        out.planenum = planenum;
                         if (out.planenum < 0 || out.planenum >= limits::max_map_planes)
                             err::fatal("invalid direct surface plane index");
                         const int children[2] = {source.front, source.back};
+                        const bool flip = flip_plane[(size_t)source.plane];
                         for (int side = 0; side < 2; side++)
                         {
-                            const bool flip = source.plane >= 0
-                                && source.plane < (int)flip_axial.size()
-                                && flip_axial[(size_t)source.plane];
                             int child = children[flip ? 1 - side : side];
                             if (child >= 0) child += node_base;
                             if (child >= limits::max_map_clipnodes)

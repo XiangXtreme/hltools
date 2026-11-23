@@ -970,6 +970,24 @@ namespace csg
             const size_t before = tree.nodes.size();
             tree.nodes = std::move(compacted);
             tree.head = remap(root);
+
+            std::vector<int> plane_remap(tree.planes.size(), -1);
+            std::vector<direct_clip::plane> used_planes;
+            used_planes.reserve(std::min(tree.planes.size(), tree.nodes.size()));
+            for (auto &node : tree.nodes)
+            {
+                if (node.plane < 0 || (size_t)node.plane >= tree.planes.size())
+                    err::fatal("legacytrim: invalid fragment tree plane %d", node.plane);
+                int &mapped = plane_remap[(size_t)node.plane];
+                if (mapped < 0)
+                {
+                    mapped = (int)used_planes.size();
+                    used_planes.push_back(tree.planes[(size_t)node.plane]);
+                }
+                node.plane = mapped;
+            }
+            tree.planes = std::move(used_planes);
+
             logging::info("legacytrim: compacted direct tree %zu -> %zu nodes\n",
                           before, tree.nodes.size());
         }

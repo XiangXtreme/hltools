@@ -106,3 +106,42 @@ test("write_bsp preserves direct surface collision across the large tree boundar
         }
     }
 }
+
+test("write_bsp deduplicates direct surface planes across hulls and models")
+{
+    const auto root = test_support::scratch_directory("bsp_direct_surface_dedup");
+    format::map_data map;
+    map.models.resize(3);
+    format::dclipnode_t world = {};
+    world.children[0] = world.children[1] = bsp::contents_empty;
+    map.clipnodes.push_back(world);
+
+    bsp::bsp_state state;
+    state.map = &map;
+    state.base_path = (root / "output").string();
+    state.options.noopt = true;
+    state.options.nobrink = true;
+
+    state.surface_clips.resize(3);
+    for (size_t m = 1; m <= 2; m++)
+    {
+        auto &direct = state.surface_clips[m];
+        direct.hulls[1] = box_tree(6);
+        direct.hulls[3] = box_tree(6);
+        // Append unused planes that would blow past 32768 if emitted blindly.
+        for (int extra = 0; extra < 10000; extra++)
+            direct.hulls[1].planes.push_back({{0.6, 0.8, 0}, (vec_t)(300 + extra)});
+        direct.valid = true;
+    }
+
+    bsp::finish_bsp_file(state);
+    expect(map.planes.size() == 6);
+    for (size_t m = 1; m <= 2; m++)
+        for (int hull = 1; hull <= 3; hull++)
+        {
+            expect(engine_contents(map, map.models[m].headnode[hull], {0, 0, 0}) ==
+                   bsp::contents_solid);
+            expect(engine_contents(map, map.models[m].headnode[hull], {-11, 0, 0}) ==
+                   bsp::contents_empty);
+        }
+}
