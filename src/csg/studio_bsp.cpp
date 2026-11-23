@@ -376,6 +376,9 @@ namespace csg
         {
             if (!value || *value == '\0')
                 return 0;
+            if (std::strcmp(value, "4") == 0 || str::iequals(value, "convex")
+                || str::iequals(value, "convex_approx") || str::iequals(value, "exacthull_convex"))
+                return 4;
             if (std::strcmp(value, "2") == 0 || str::iequals(value, "exacthull"))
                 return 2;
             if (std::strcmp(value, "3") == 0 || str::iequals(value, "exacthull_legacy")
@@ -384,6 +387,14 @@ namespace csg
             if (std::strcmp(value, "1") == 0 || str::iequals(value, "yes") || str::iequals(value, "true"))
                 return 1;
             return 0;
+        }
+
+        const char *collision_mode_value(int collision_mode)
+        {
+            if (collision_mode == 2) return "2";
+            if (collision_mode == 3) return "3";
+            if (collision_mode == 4) return "4";
+            return "";
         }
 
         void strip_studio_keys(map_entity &entity, bool world, int collision_mode)
@@ -411,12 +422,12 @@ namespace csg
             entity.set_value("scale", "");
             entity.set_value("xform", "");
             entity.set_value("zhlt_studiobsp", "");
-            if (collision_mode == 2)
-                entity.set_value("zhlt_studiobsp_collision", "2");
-            else if (collision_mode == 3)
-                entity.set_value("zhlt_studiobsp_collision", "3");
-            else
-                entity.set_value("zhlt_studiobsp_collision", "");
+            entity.set_value("zhlt_studiobsp_collision", collision_mode_value(collision_mode));
+            if (collision_mode != 4)
+            {
+                entity.set_value("zhlt_studiobsp_concavity", "");
+                entity.set_value("zhlt_studiobsp_max_hulls", "");
+            }
             entity.set_value("zhlt_studiobsp_doublesided", "");
             entity.set_value("zhlt_studiobsp_thickness", "");
             entity.set_value("zhlt_studiobsp_world", "");
@@ -837,7 +848,7 @@ namespace csg
             if (bake_mode == 1)
             {
                 bool world = map.entities[(std::size_t)i].int_value("zhlt_studiobsp_world") != 0;
-                if (world && (collision_mode == 2 || collision_mode == 3))
+                if (world && collision_mode >= 2)
                 {
                     logging::warn("zhlt_studiobsp: entity %d: ExactHull collision requires a submodel; forcing world = 0 (func_wall)\n", i);
                     world = false;
@@ -879,12 +890,19 @@ namespace csg
                 map_entity col_ent;
                 col_ent.set_value("classname", "func_wall");
                 col_ent.set_value("zhlt_collision_only", "1");
-                if (collision_mode == 2)
-                    col_ent.set_value("zhlt_studiobsp_collision", "2");
-                else if (collision_mode == 3)
-                    col_ent.set_value("zhlt_studiobsp_collision", "3");
+                if (collision_mode >= 2)
+                    col_ent.set_value("zhlt_studiobsp_collision", collision_mode_value(collision_mode));
                 else
                     col_ent.set_value("zhlt_studiobsp_collision", "1");
+                if (collision_mode == 4)
+                {
+                    const char *concavity = map.entities[(std::size_t)i].value("zhlt_studiobsp_concavity");
+                    const char *max_hulls = map.entities[(std::size_t)i].value("zhlt_studiobsp_max_hulls");
+                    if (*concavity != '\0')
+                        col_ent.set_value("zhlt_studiobsp_concavity", concavity);
+                    if (*max_hulls != '\0')
+                        col_ent.set_value("zhlt_studiobsp_max_hulls", max_hulls);
+                }
 
                 col_ent.first_brush = (int)map.brushes.size();
                 col_ent.num_brushes = 0;
@@ -904,6 +922,8 @@ namespace csg
                 map_entity &orig_ent = map.entities[(std::size_t)i];
                 orig_ent.set_value("zhlt_studiobsp", "");
                 orig_ent.set_value("zhlt_studiobsp_collision", "");
+                orig_ent.set_value("zhlt_studiobsp_concavity", "");
+                orig_ent.set_value("zhlt_studiobsp_max_hulls", "");
                 orig_ent.set_value("zhlt_studiobsp_doublesided", "");
                 orig_ent.set_value("zhlt_studiobsp_thickness", "");
                 orig_ent.set_value("zhlt_studiobsp_world", "");
@@ -916,5 +936,66 @@ namespace csg
                           generated);
         }
         return registry.order;
+    }
+
+    bool extract_studio_model_triangles(
+        const std::vector<byte> &data,
+        const math::vec3v &origin,
+        const math::vec3v &angles,
+        const math::vec3v &scale,
+        int body,
+        int skin,
+        std::vector<decomp_triangle> &out_triangles,
+        std::string *error)
+    {
+        out_triangles.clear();
+        if (data.empty())
+        {
+            if (error)
+                *error = "empty model data";
+            return false;
+        }
+
+        format::goldsrc_model_pose pose;
+        pose.body = body;
+        pose.skin = skin;
+        format::studio_model model;
+        if (!format::read_goldsrc_model(data, pose, model, error))
+            return false;
+
+        math::vec3v clamped_scale = scale;
+        if (clamped_scale == math::vec3v{})
+            clamped_scale = {1.0, 1.0, 1.0};
+        for (int axis = 0; axis < 3; axis++)
+        {
+            if (!std::isfinite(clamped_scale[axis]) || clamped_scale[axis] < 0.01)
+                clamped_scale[axis] = 1.0;
+            if (clamped_scale[axis] > 16.0)
+                clamped_scale[axis] = 16.0;
+        }
+
+        math::vec3v fixed_angles = angles;
+        fixed_angles[0] = -fixed_angles[0];
+        const placement p = placement_for(origin, fixed_angles, clamped_scale);
+
+        for (const format::studio_mesh &mesh : model.meshes)
+        {
+            for (std::size_t t = 0; t + 2 < mesh.indices.size(); t += 3)
+            {
+                decomp_triangle tri;
+                for (int k = 0; k < 3; k++)
+                {
+                    const format::studio_vertex &vertex =
+                        model.vertices[(std::size_t)mesh.indices[t + (std::size_t)k]];
+                    tri.points[k] = place(p, vertex.position);
+                }
+                const math::vec3v normal = math::cross(tri.points[1] - tri.points[0],
+                                                       tri.points[2] - tri.points[0]);
+                if (math::length(normal) < 1e-6)
+                    continue;
+                out_triangles.push_back(tri);
+            }
+        }
+        return !out_triangles.empty();
     }
 }

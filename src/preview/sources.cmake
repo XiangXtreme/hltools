@@ -14,6 +14,7 @@ set(HLTOOLS_PREVIEW_CSG_SOURCES
   src/csg/brush.cpp
   src/csg/brush_union.cpp
   src/csg/clip_merge.cpp
+  src/csg/convex_decomp.cpp
   src/csg/csg.cpp
   src/csg/entity_output_fixups.cpp
   src/csg/hull_file.cpp

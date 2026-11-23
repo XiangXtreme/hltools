@@ -6,6 +6,7 @@
 
 #include "common/filesystem.h"
 #include "common/string_util.h"
+#include "csg/convex_decomp.h"
 #include "csg/studio_bsp.h"
 #include "format/mdl/goldsrc/model.h"
 #include "support/scratch.h"
@@ -715,5 +716,134 @@ suite("unit.csg.studio_bsp")
         expect(point_contents({79, 60, 67}) == -2);
         expect(point_contents({81, 0, 0}) == -1);
         expect(point_contents({0, 0, 69}) == -1);
+    }
+
+    test("convex_decomp splits concave L-shape cleanly, extrudes flat quad, and builds compact Mode 4 hull")
+    {
+        auto push_quad = [](std::vector<csg::decomp_triangle> &tris,
+                            const math::vec3v &a, const math::vec3v &b,
+                            const math::vec3v &c, const math::vec3v &d) {
+            tris.push_back({{a, b, c}});
+            tris.push_back({{a, c, d}});
+        };
+        auto push_box = [&](std::vector<csg::decomp_triangle> &tris,
+                            const math::vec3v &lo, const math::vec3v &hi) {
+            push_quad(tris, {lo.x, lo.y, hi.z}, {hi.x, lo.y, hi.z}, {hi.x, hi.y, hi.z}, {lo.x, hi.y, hi.z});
+            push_quad(tris, {lo.x, hi.y, lo.z}, {hi.x, hi.y, lo.z}, {hi.x, lo.y, lo.z}, {lo.x, lo.y, lo.z});
+            push_quad(tris, {lo.x, lo.y, lo.z}, {hi.x, lo.y, lo.z}, {hi.x, lo.y, hi.z}, {lo.x, lo.y, hi.z});
+            push_quad(tris, {hi.x, hi.y, lo.z}, {lo.x, hi.y, lo.z}, {lo.x, hi.y, hi.z}, {hi.x, hi.y, hi.z});
+            push_quad(tris, {lo.x, hi.y, lo.z}, {lo.x, lo.y, lo.z}, {lo.x, lo.y, hi.z}, {lo.x, hi.y, hi.z});
+            push_quad(tris, {hi.x, lo.y, lo.z}, {hi.x, hi.y, lo.z}, {hi.x, hi.y, hi.z}, {hi.x, lo.y, hi.z});
+        };
+
+        // L-shaped bracket leaving (32..96, 32..96) deep open pocket.
+        std::vector<csg::decomp_triangle> l_tris;
+        push_box(l_tris, {0, 0, 0}, {96, 24, 32});
+        push_box(l_tris, {0, 24, 0}, {24, 96, 32});
+
+        csg::convex_decomp_options decomp_opts;
+        decomp_opts.max_hulls = 8;
+        decomp_opts.concavity = 1.0;
+        const auto pieces = csg::decompose_triangles_convex(l_tris, decomp_opts);
+        require(pieces.size() >= 2);
+        require(pieces.size() <= 8);
+
+        auto point_in_piece = [](const csg::convex_piece &piece, const math::vec3v &pt) {
+            for (const auto &pl : piece.planes)
+            {
+                if (math::dot(pl.normal, pt) - pl.dist > 0.05)
+                    return false;
+            }
+            return true;
+        };
+        auto point_in_any = [&](const math::vec3v &pt) {
+            for (const auto &piece : pieces)
+                if (point_in_piece(piece, pt))
+                    return true;
+            return false;
+        };
+        expect(point_in_any({12, 12, 16}));
+        expect(point_in_any({80, 12, 16}));
+        expect(point_in_any({12, 80, 16}));
+        expect(!point_in_any({64, 64, 16}));
+
+        // Expand convex pieces into Mode 4 Minkowski tree and verify empty L pocket stays clear.
+        const math::vec3v half{16, 16, 36};
+        const auto tree = csg::build_exacthull_convex_hull(pieces, half, false);
+        require(tree.valid);
+        expect(tree.nodes.size() < 400);
+        auto point_contents = [&](const math::vec3v &pt) {
+            int node = tree.head;
+            while (node >= 0)
+            {
+                const auto &n = tree.nodes[(size_t)node];
+                const auto &p = tree.planes[(size_t)n.plane];
+                const vec_t d = math::dot(pt, p.normal) - p.dist;
+                node = d >= 0 ? n.front : n.back;
+            }
+            return node;
+        };
+        expect(point_contents({12, 12, 16}) == -2);
+        expect(point_contents({80, 12, 16}) == -2);
+        expect(point_contents({12, 80, 16}) == -2);
+        expect(point_contents({64, 64, 16}) == -1); // 40 units clear of both arms (> 16 half!)
+
+        // Flat planar quad must be extruded safely into a closed 3D hull.
+        std::vector<csg::decomp_triangle> flat_tris;
+        push_quad(flat_tris, {-16, -16, 0}, {16, -16, 0}, {16, 16, 0}, {-16, 16, 0});
+        const auto flat_pieces = csg::decompose_triangles_convex(flat_tris);
+        require(flat_pieces.size() == 1);
+        expect(flat_pieces[0].vertices.size() >= 8);
+        expect(flat_pieces[0].volume > 500.0);
+    }
+
+    test("studio_bsp.mode4 convex_approx decouples visual mdl and preserves valid compact surface_clips")
+    {
+        const std::filesystem::path root = test_support::scratch_directory("csg_studio_col_mode4");
+        write_model(root);
+        const std::string wad_path = (root / "maps" / "test.wad").string();
+        test_wad::write(wad_path, {"STONE"});
+
+        std::vector<byte> raw_mdl;
+        require(fs::read_all((root / "models" / "props" / "bake.mdl").string(), raw_mdl));
+        std::vector<csg::decomp_triangle> extracted;
+        std::string err;
+        require(csg::extract_studio_model_triangles(
+            raw_mdl, {100, 50, 20}, {0, 90, 0}, {2, 2, 2}, 0, 0, extracted, &err));
+        expect(extracted.size() >= 2);
+
+        csg::map_source map;
+        add_world_cube(map, wad_path);
+
+        csg::map_entity entity;
+        entity.set_value("classname", "cycler_sprite");
+        entity.set_value("model", "models/props/bake.mdl");
+        entity.set_value("origin", "100 50 20");
+        entity.set_value("zhlt_studiobsp_collision", "4");
+        entity.set_value("zhlt_studiobsp_max_hulls", "8");
+        entity.set_value("zhlt_studiobsp_concavity", "1.5");
+        map.entities.push_back(entity);
+
+        csg::csg_options options;
+        options.brush.clip = csg::clip_type::simple;
+        options.wad.map_path = (root / "maps" / "test.map").string();
+        options.wad.wad_textures = true;
+        csg::csg_result result = csg::run_csg(map, options);
+
+        require(result.map.entities.size() == 3);
+        expect(std::string(result.map.entities[1].value("classname")) == "cycler_sprite");
+        expect(std::string(result.map.entities[1].value("model")) == "models/props/bake.mdl");
+        expect(std::string(result.map.entities[2].value("classname")) == "func_wall");
+        expect(std::string(result.map.entities[2].value("zhlt_studiobsp_collision")) == "4");
+        expect(std::string(result.map.entities[2].value("zhlt_studiobsp_max_hulls")) == "8");
+
+        csg::intermediate_data data = csg::build_intermediate_data(result, options.brush);
+        csg::build_bsp_data(result);
+        require(data.surface_clips.size() == 2);
+        expect(!data.surface_clips[0].valid);
+        expect(data.surface_clips[1].valid);
+        expect(data.surface_clips[1].hulls[1].valid);
+        expect(data.surface_clips[1].hulls[3].valid);
+        expect(!data.surface_clips[1].hulls[1].nodes.empty());
     }
 }

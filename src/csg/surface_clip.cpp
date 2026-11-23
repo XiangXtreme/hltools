@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <future>
 #include <functional>
 #include <limits>
@@ -819,97 +820,155 @@ namespace csg
                        std::vector<direct_clip::node> &nodes,
                        build_tree_scratch &scratch, int depth = 0)
         {
-            if (fragments.empty()) return -1;
-            if (depth > 4096)
-                err::fatal("legacytrim: fragment BSP depth exceeded");
-            for (const auto &f : fragments)
-                if (fragment_mask_contains(f.used, f.sides)) return -2;
+            int root = -1;
+            int parent_idx = -1;
+            bool parent_front = false;
+            auto attach = [&](int child_val) {
+                if (parent_idx < 0)
+                    root = child_val;
+                else if (parent_front)
+                    nodes[(size_t)parent_idx].front = child_val;
+                else
+                    nodes[(size_t)parent_idx].back = child_val;
+            };
 
-            auto &candidates = scratch.candidates;
-            candidates.clear();
-            if (scratch.plane_marks.size() != planes.values.size())
-                scratch.plane_marks.assign(planes.values.size(), 0);
-            if (++scratch.generation == std::numeric_limits<int>::max())
+            for (;; depth++)
             {
-                std::fill(scratch.plane_marks.begin(), scratch.plane_marks.end(), 0);
-                scratch.generation = 1;
-            }
-            for (const auto &f : fragments)
-                for (size_t word_index = 0; word_index < f.sides.size(); word_index++)
+                if (fragments.empty())
                 {
-                    const uint64_t used = word_index < f.used.size() ? f.used[word_index] : 0;
-                    uint64_t bits = f.sides[word_index] & ~used;
-                    while (bits)
-                    {
-                        const int plane = (int)(word_index * 64 + fragment_mask_first_bit(bits));
-                        if (plane < (int)scratch.plane_marks.size()
-                            && scratch.plane_marks[(size_t)plane] != scratch.generation)
-                        {
-                            scratch.plane_marks[(size_t)plane] = scratch.generation;
-                            candidates.push_back(plane);
-                        }
-                        bits &= bits - 1;
-                    }
+                    attach(-1);
+                    return root;
                 }
-            if (candidates.empty()) return -2;
-            // Match brushbsp.py's bounded splitter survey.  Without this cap
-            // a large terrain shell spends most of its time scoring every
-            // historical facet plane at every recursive cell.
-            if (candidates.size() > 24)
-            {
-                std::mt19937 rng(0x5eedu + (unsigned)depth);
-                std::shuffle(candidates.begin(), candidates.end(), rng);
-                candidates.resize(24);
-            }
-
-            int best = -1;
-            int best_score = std::numeric_limits<int>::max();
-            int best_front_count = 0, best_back_count = 0, best_cut_count = 0;
-            for (int pid : candidates)
-            {
-                int front = 0, back = 0, cut = 0;
-                const auto &p = planes.values[(size_t)pid];
+                if (depth > 4096)
+                    err::fatal("legacytrim: fragment BSP depth exceeded");
                 for (const auto &f : fragments)
                 {
-                    vec_t minv = std::numeric_limits<vec_t>::max();
-                    vec_t maxv = -std::numeric_limits<vec_t>::max();
-                    for (const auto &v : f.vertices)
+                    if (fragment_mask_contains(f.used, f.sides))
                     {
-                        vec_t x = math::dot(v, p.normal) - p.dist;
-                        minv = std::min(minv, x); maxv = std::max(maxv, x);
+                        attach(-2);
+                        return root;
                     }
-                    if (maxv <= fragment_epsilon) back++;
-                    else if (minv >= -fragment_epsilon) front++;
-                    else cut++;
                 }
-                int score = 3 * cut + std::abs(front - back);
-                if (score < best_score)
+
+                auto &candidates = scratch.candidates;
+                candidates.clear();
+                if (scratch.plane_marks.size() != planes.values.size())
+                    scratch.plane_marks.assign(planes.values.size(), 0);
+                if (++scratch.generation == std::numeric_limits<int>::max())
                 {
-                    best_score = score;
-                    best = pid;
-                    best_front_count = front;
-                    best_back_count = back;
-                    best_cut_count = cut;
+                    std::fill(scratch.plane_marks.begin(), scratch.plane_marks.end(), 0);
+                    scratch.generation = 1;
+                }
+                for (const auto &f : fragments)
+                    for (size_t word_index = 0; word_index < f.sides.size(); word_index++)
+                    {
+                        const uint64_t used = word_index < f.used.size() ? f.used[word_index] : 0;
+                        uint64_t bits = f.sides[word_index] & ~used;
+                        while (bits)
+                        {
+                            const int plane = (int)(word_index * 64 + fragment_mask_first_bit(bits));
+                            if (plane < (int)scratch.plane_marks.size()
+                                && scratch.plane_marks[(size_t)plane] != scratch.generation)
+                            {
+                                scratch.plane_marks[(size_t)plane] = scratch.generation;
+                                candidates.push_back(plane);
+                            }
+                            bits &= bits - 1;
+                        }
+                    }
+                if (candidates.empty())
+                {
+                    attach(-2);
+                    return root;
+                }
+                // Match brushbsp.py's bounded splitter survey.  Without this cap
+                // a large terrain shell spends most of its time scoring every
+                // historical facet plane at every recursive cell.
+                if (candidates.size() > 24)
+                {
+                    std::mt19937 rng(0x5eedu + (unsigned)depth);
+                    std::shuffle(candidates.begin(), candidates.end(), rng);
+                    candidates.resize(24);
+                }
+
+                int best = -1;
+                int best_score = std::numeric_limits<int>::max();
+                int best_front_count = 0, best_back_count = 0, best_cut_count = 0;
+                for (int pid : candidates)
+                {
+                    int front = 0, back = 0, cut = 0;
+                    const auto &p = planes.values[(size_t)pid];
+                    for (const auto &f : fragments)
+                    {
+                        vec_t minv = std::numeric_limits<vec_t>::max();
+                        vec_t maxv = -std::numeric_limits<vec_t>::max();
+                        for (const auto &v : f.vertices)
+                        {
+                            vec_t x = math::dot(v, p.normal) - p.dist;
+                            minv = std::min(minv, x); maxv = std::max(maxv, x);
+                        }
+                        if (maxv <= fragment_epsilon) back++;
+                        else if (minv >= -fragment_epsilon) front++;
+                        else cut++;
+                    }
+                    int score = 3 * cut + std::abs(front - back);
+                    if (score < best_score)
+                    {
+                        best_score = score;
+                        best = pid;
+                        best_front_count = front;
+                        best_back_count = back;
+                        best_cut_count = cut;
+                    }
+                }
+
+                int index = (int)nodes.size();
+                if (nodes.size() >= 500000)
+                    err::fatal("legacytrim: fragment BSP exceeded the internal node budget (fragments=%zu, depth=%d)", fragments.size(), depth);
+
+                std::vector<fragment> front, back;
+                front.reserve((size_t)best_front_count + (size_t)best_cut_count);
+                back.reserve((size_t)best_back_count + (size_t)best_cut_count);
+                const auto &p = planes.values[(size_t)best];
+                for (auto &f : fragments)
+                    split_fragment(f, best, p, planes, scratch.split_scratch, front, back);
+                fragments.clear();
+                fragments.shrink_to_fit();
+
+                nodes.push_back({best, -1, -1});
+                attach(index);
+
+                if (front.empty())
+                {
+                    nodes[(size_t)index].front = -1;
+                    fragments = std::move(back);
+                    parent_idx = index;
+                    parent_front = false;
+                    continue;
+                }
+                if (back.empty())
+                {
+                    nodes[(size_t)index].back = -1;
+                    fragments = std::move(front);
+                    parent_idx = index;
+                    parent_front = true;
+                    continue;
+                }
+                if (front.size() <= back.size())
+                {
+                    nodes[(size_t)index].front = build_tree(std::move(front), planes, nodes, scratch, depth + 1);
+                    fragments = std::move(back);
+                    parent_idx = index;
+                    parent_front = false;
+                }
+                else
+                {
+                    nodes[(size_t)index].back = build_tree(std::move(back), planes, nodes, scratch, depth + 1);
+                    fragments = std::move(front);
+                    parent_idx = index;
+                    parent_front = true;
                 }
             }
-
-            int index = (int)nodes.size();
-            if (nodes.size() >= 500000)
-                err::fatal("legacytrim: fragment BSP exceeded the internal node budget (fragments=%zu, depth=%d)", fragments.size(), depth);
-
-            std::vector<fragment> front, back;
-            front.reserve((size_t)best_front_count + (size_t)best_cut_count);
-            back.reserve((size_t)best_back_count + (size_t)best_cut_count);
-            const auto &p = planes.values[(size_t)best];
-            for (auto &f : fragments)
-                split_fragment(f, best, p, planes, scratch.split_scratch, front, back);
-            fragments.clear();
-            fragments.shrink_to_fit();
-
-            nodes.push_back({best, -1, -1});
-            nodes[(size_t)index].front = build_tree(std::move(front), planes, nodes, scratch, depth + 1);
-            nodes[(size_t)index].back = build_tree(std::move(back), planes, nodes, scratch, depth + 1);
-            return index;
         }
 
         // brushbsp.py compacts its fragment tree before it is spliced into
@@ -2268,6 +2327,85 @@ namespace csg
             return result;
         }
 
+        void append_exacthull_fragment(
+            const math::bounding_box &bounds,
+            const std::vector<direct_clip::plane> &candidates,
+            plane_table &output_planes,
+            std::vector<fragment> &fragments)
+        {
+            auto poly = clip_exact_polyhedron(bounds, candidates);
+            if (!poly || poly->vertices.size() < 4)
+                return;
+
+            fragment f;
+            f.vertices = poly->vertices;
+            f.incidence.resize(f.vertices.size());
+            for (const auto &p : candidates)
+            {
+                if (!boundary_supporting_plane(*poly, p))
+                    continue;
+                const int pid = output_planes.add(p.normal, p.dist);
+                int count = 0;
+                for (size_t i = 0; i < f.vertices.size(); i++)
+                {
+                    if (std::fabs(math::dot(f.vertices[i], p.normal) - p.dist) <= fragment_epsilon * 10)
+                    {
+                        fragment_mask_set(f.incidence[i], pid);
+                        count++;
+                    }
+                }
+                if (count >= 3)
+                    fragment_mask_set(f.sides, pid);
+            }
+            if (f.vertices.size() >= 4 && !f.sides.empty())
+                fragments.push_back(std::move(f));
+        }
+
+        direct_clip::tree finalize_exacthull_tree(
+            std::vector<fragment> fragments,
+            plane_table &output_planes,
+            const math::vec3v &half,
+            const std::vector<math::vec3v> &bound_points,
+            const char *mode_label)
+        {
+            direct_clip::tree tree;
+            if (fragments.empty())
+                return tree;
+
+            fragment_normalize_masks(fragments, output_planes.values.size());
+            logging::info("exacthull: %zu fragments, %zu active planes, hull half %g %g %g (%s)\n",
+                          fragments.size(), output_planes.values.size(),
+                          (double)half.x, (double)half.y, (double)half.z,
+                          mode_label);
+
+            build_tree_scratch build_scratch;
+            tree.head = build_tree(std::move(fragments), output_planes, tree.nodes, build_scratch);
+            tree.planes = std::move(output_planes.values);
+            tree.valid = tree.head >= 0;
+            compact_direct_tree(tree);
+
+            bool have_bounds = false;
+            for (const math::vec3v &v : bound_points)
+            {
+                const math::vec3v v_mins = v - half;
+                const math::vec3v v_maxs = v + half;
+                if (!have_bounds)
+                {
+                    tree.mins = v_mins;
+                    tree.maxs = v_maxs;
+                    have_bounds = true;
+                }
+                else
+                {
+                    for (int axis = 0; axis < 3; axis++)
+                    {
+                        tree.mins[axis] = std::min(tree.mins[axis], v_mins[axis]);
+                        tree.maxs[axis] = std::max(tree.maxs[axis], v_maxs[axis]);
+                    }
+                }
+            }
+            return tree;
+        }
     }
 
     direct_clip::tree build_exacthull_hull(
@@ -2275,12 +2413,13 @@ namespace csg
         const math::vec3v &half,
         bool legacy_mode)
     {
-        direct_clip::tree tree;
-        if (triangles.empty()) return tree;
+        if (triangles.empty()) return direct_clip::tree{};
 
         plane_table output_planes;
         std::vector<fragment> fragments;
         fragments.reserve(triangles.size());
+        std::vector<math::vec3v> bound_points;
+        bound_points.reserve(triangles.size() * 3);
 
         const math::vec3v axes[3] = {
             math::vec3v{1, 0, 0},
@@ -2290,6 +2429,10 @@ namespace csg
 
         for (const auto &tri : triangles)
         {
+            bound_points.push_back(tri.points[0]);
+            bound_points.push_back(tri.points[1]);
+            bound_points.push_back(tri.points[2]);
+
             math::vec3v n_tri = math::cross(tri.points[1] - tri.points[0],
                                             tri.points[2] - tri.points[0]);
             if (math::length(n_tri) < 1e-7)
@@ -2366,70 +2509,119 @@ namespace csg
             tri_bounds.mins -= half + math::vec3v{2, 2, 2};
             tri_bounds.maxs += half + math::vec3v{2, 2, 2};
 
-            auto poly = clip_exact_polyhedron(tri_bounds, candidates);
-            if (!poly || poly->vertices.size() < 4) continue;
-
-            fragment f;
-            f.vertices = poly->vertices;
-            f.incidence.resize(f.vertices.size());
-            for (const auto &p : candidates)
-            {
-                if (!boundary_supporting_plane(*poly, p)) continue;
-                const int pid = output_planes.add(p.normal, p.dist);
-                int count = 0;
-                for (size_t i = 0; i < f.vertices.size(); i++)
-                {
-                    if (std::fabs(math::dot(f.vertices[i], p.normal) - p.dist) <= fragment_epsilon * 10)
-                    {
-                        fragment_mask_set(f.incidence[i], pid);
-                        count++;
-                    }
-                }
-                if (count >= 3)
-                    fragment_mask_set(f.sides, pid);
-            }
-            if (f.vertices.size() >= 4 && !f.sides.empty())
-                fragments.push_back(std::move(f));
+            append_exacthull_fragment(tri_bounds, candidates, output_planes, fragments);
         }
 
-        if (fragments.empty()) return tree;
+        return finalize_exacthull_tree(
+            std::move(fragments), output_planes, half, bound_points,
+            legacy_mode ? "legacytrim" : "simple");
+    }
 
-        fragment_normalize_masks(fragments, output_planes.values.size());
-        logging::info("exacthull: %zu fragments, %zu active planes, hull half %g %g %g (%s)\n",
-                      fragments.size(), output_planes.values.size(),
-                      (double)half.x, (double)half.y, (double)half.z,
-                      legacy_mode ? "legacytrim" : "simple");
+    direct_clip::tree build_exacthull_convex_hull(
+        const std::vector<convex_piece> &pieces,
+        const math::vec3v &half,
+        bool legacy_mode)
+    {
+        if (pieces.empty())
+            return direct_clip::tree{};
 
-        build_tree_scratch build_scratch;
-        tree.head = build_tree(std::move(fragments), output_planes, tree.nodes, build_scratch);
-        tree.planes = std::move(output_planes.values);
-        tree.valid = tree.head >= 0;
-        compact_direct_tree(tree);
+        plane_table output_planes;
+        std::vector<fragment> fragments;
+        fragments.reserve(pieces.size());
+        std::vector<math::vec3v> bound_points;
 
-        bool have_bounds = false;
-        for (const auto &tri : triangles)
+        const math::vec3v axes[3] = {
+            math::vec3v{1, 0, 0},
+            math::vec3v{0, 1, 0},
+            math::vec3v{0, 0, 1}
+        };
+
+        for (const convex_piece &piece : pieces)
         {
-            for (const auto &v : tri.points)
-            {
-                const math::vec3v v_mins = v - half;
-                const math::vec3v v_maxs = v + half;
-                if (!have_bounds)
+            if (piece.vertices.size() < 4 || piece.planes.size() < 4)
+                continue;
+            bound_points.insert(bound_points.end(), piece.vertices.begin(), piece.vertices.end());
+
+            std::vector<direct_clip::plane> candidates;
+            candidates.reserve(piece.planes.size() + 16);
+
+            const vec_t normal_merge_dot = piece.planes.size() > 14 ? (vec_t)0.994 : (vec_t)0.99999;
+
+            auto add_candidate = [&](const math::vec3v &normal, bool allow_merge) {
+                if (math::length(normal) < 1e-7)
+                    return;
+                math::vec3v n = normal;
+                math::normalize(n);
+
+                const vec_t offset = legacy_mode
+                    ? (vec_t)(n.x * n.x * half.x + n.y * n.y * half.y + n.z * n.z * half.z)
+                    : (vec_t)(std::fabs(n.x) * half.x + std::fabs(n.y) * half.y + std::fabs(n.z) * half.z);
+
+                vec_t max_dot = -std::numeric_limits<vec_t>::max();
+                for (const math::vec3v &v : piece.vertices)
+                    max_dot = std::max(max_dot, (vec_t)math::dot(n, v));
+                const vec_t dist = max_dot + offset;
+
+                for (const auto &existing : candidates)
                 {
-                    tree.mins = v_mins;
-                    tree.maxs = v_maxs;
-                    have_bounds = true;
-                }
-                else
-                {
-                    for (int axis = 0; axis < 3; axis++)
+                    if (allow_merge && math::dot(existing.normal, n) >= normal_merge_dot)
+                        return;
+                    if (math::length(existing.normal - n) <= plane_normal_tolerance
+                        && std::fabs(existing.dist - dist) <= plane_dist_tolerance)
                     {
-                        tree.mins[axis] = std::min(tree.mins[axis], v_mins[axis]);
-                        tree.maxs[axis] = std::max(tree.maxs[axis], v_maxs[axis]);
+                        return;
                     }
                 }
+                candidates.push_back({n, dist});
+            };
+
+            add_candidate(math::vec3v{ 1,  0,  0}, false);
+            add_candidate(math::vec3v{-1,  0,  0}, false);
+            add_candidate(math::vec3v{ 0,  1,  0}, false);
+            add_candidate(math::vec3v{ 0, -1,  0}, false);
+            add_candidate(math::vec3v{ 0,  0,  1}, false);
+            add_candidate(math::vec3v{ 0,  0, -1}, false);
+
+            for (const convex_piece_plane &pl : piece.planes)
+                add_candidate(pl.normal, true);
+
+            for (const auto &edge : piece.edges)
+            {
+                const math::vec3v &a = piece.vertices[(size_t)edge.first];
+                const math::vec3v &b = piece.vertices[(size_t)edge.second];
+                const math::vec3v e = b - a;
+                for (const auto &axis : axes)
+                {
+                    math::vec3v c = math::cross(e, axis);
+                    if (math::normalize(c) <= boundary_plane_epsilon)
+                        continue;
+                    const vec_t d = math::dot(c, a);
+                    bool front = false;
+                    bool back = false;
+                    for (const math::vec3v &v : piece.vertices)
+                    {
+                        const vec_t side = math::dot(c, v) - d;
+                        front |= side > boundary_clip_epsilon;
+                        back |= side < -boundary_clip_epsilon;
+                    }
+                    if (!front)
+                        add_candidate(c, true);
+                    if (!back)
+                        add_candidate(-c, true);
+                }
             }
+
+            math::bounding_box piece_bounds;
+            for (const math::vec3v &v : piece.vertices)
+                piece_bounds.add(v);
+            piece_bounds.mins -= half + math::vec3v{2, 2, 2};
+            piece_bounds.maxs += half + math::vec3v{2, 2, 2};
+
+            append_exacthull_fragment(piece_bounds, candidates, output_planes, fragments);
         }
-        return tree;
+
+        return finalize_exacthull_tree(
+            std::move(fragments), output_planes, half, bound_points, "convex");
     }
 
     std::vector<direct_clip::model> build_surface_clip_models(
@@ -2465,14 +2657,18 @@ namespace csg
             int studio_mode = 0;
             if (col_val)
             {
-                if (std::strcmp(col_val, "2") == 0 || str::iequals(col_val, "exacthull"))
+                if (std::strcmp(col_val, "4") == 0 || str::iequals(col_val, "convex")
+                    || str::iequals(col_val, "convex_approx")
+                    || str::iequals(col_val, "exacthull_convex"))
+                    studio_mode = 4;
+                else if (std::strcmp(col_val, "2") == 0 || str::iequals(col_val, "exacthull"))
                     studio_mode = 2;
                 else if (std::strcmp(col_val, "3") == 0 || str::iequals(col_val, "exacthull_legacy")
                          || str::iequals(col_val, "legacytrim"))
                     studio_mode = 3;
             }
 
-            if (studio_mode == 2 || studio_mode == 3)
+            if (studio_mode >= 2)
             {
                 if (entity.entity_num == 0)
                 {
@@ -2496,6 +2692,50 @@ namespace csg
                 }
 
                 if (studio_triangles.empty()) continue;
+
+                if (studio_mode == 4)
+                {
+                    convex_decomp_options decomp_opts;
+                    const char *conc_val = map_ent.value("zhlt_studiobsp_concavity");
+                    if (conc_val && *conc_val != '\0')
+                    {
+                        const double parsed = std::atof(conc_val);
+                        if (std::isfinite(parsed))
+                            decomp_opts.concavity = std::clamp(parsed, 0.1, 64.0);
+                    }
+                    const char *hulls_val = map_ent.value("zhlt_studiobsp_max_hulls");
+                    if (hulls_val && *hulls_val != '\0')
+                    {
+                        const int parsed = std::atoi(hulls_val);
+                        if (parsed > 0)
+                            decomp_opts.max_hulls = std::clamp(parsed, 1, 64);
+                    }
+
+                    std::vector<decomp_triangle> decomp_tris;
+                    decomp_tris.reserve(studio_triangles.size());
+                    for (const exacthull_triangle &tri : studio_triangles)
+                        decomp_tris.push_back({{tri.points[0], tri.points[1], tri.points[2]}});
+
+                    const std::vector<convex_piece> pieces = decompose_triangles_convex(decomp_tris, decomp_opts);
+                    if (pieces.empty())
+                        continue;
+
+                    auto hull1 = std::async(std::launch::async, [&pieces, &options]() {
+                        return build_exacthull_convex_hull(pieces, options.hull_size[1][1], false);
+                    });
+                    auto hull3 = std::async(std::launch::async, [&pieces, &options]() {
+                        return build_exacthull_convex_hull(pieces, options.hull_size[3][1], false);
+                    });
+                    model.hulls[1] = hull1.get();
+                    model.hulls[2] = model.hulls[1];
+                    model.hulls[3] = hull3.get();
+                    model.valid = model.hulls[1].valid && model.hulls[3].valid;
+                    if (model.valid)
+                        logging::info("exacthull convex: model %zu, %zu tris -> %zu convex hulls, hull1 %zu nodes, hull3 %zu nodes\n",
+                                      out.size() - 1, studio_triangles.size(), pieces.size(),
+                                      model.hulls[1].nodes.size(), model.hulls[3].nodes.size());
+                    continue;
+                }
 
                 const bool legacy_mode = (studio_mode == 3);
                 auto hull1 = std::async(std::launch::async, [&studio_triangles, &options, legacy_mode]() {

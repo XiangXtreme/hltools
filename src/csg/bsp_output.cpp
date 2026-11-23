@@ -816,8 +816,11 @@ namespace csg
                     const auto &map_ent = result.map.entities[(size_t)entity.entity_num];
                     const char *col = map_ent.value("zhlt_studiobsp_collision");
                     if (col && (std::strcmp(col, "2") == 0 || std::strcmp(col, "3") == 0
+                                || std::strcmp(col, "4") == 0
                                 || str::iequals(col, "exacthull") || str::iequals(col, "exacthull_legacy")
-                                || str::iequals(col, "legacytrim")))
+                                || str::iequals(col, "legacytrim") || str::iequals(col, "convex")
+                                || str::iequals(col, "convex_approx")
+                                || str::iequals(col, "exacthull_convex")))
                     {
                         wants_surface_clips = true;
                         break;
