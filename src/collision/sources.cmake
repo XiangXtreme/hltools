@@ -14,6 +14,7 @@ set(HLTOOLS_COLLISION_SOURCES
   src/csg/hull_file.cpp
   src/csg/map_parser.cpp
   src/csg/map_post.cpp
+  src/csg/studio_bsp.cpp
   src/csg/surface_clip.cpp
   src/csg/textures.cpp
   src/bsp/brush.cpp
@@ -30,4 +31,6 @@ set(HLTOOLS_COLLISION_SOURCES
   src/bsp/write_bsp.cpp
   src/format/bsp/entity_lump.cpp
   src/format/bsp/face_extents.cpp
+  src/format/mdl/goldsrc/read.cpp
+  src/format/miptex/texture.cpp
 )

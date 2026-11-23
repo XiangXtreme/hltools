@@ -3,10 +3,11 @@
 #include <string>
 #include <vector>
 
+#include "../csg/studio_bsp.h"
 #include "../format/bsp/data.h"
 
 // Embedded CSG/BSP entry point. The CLI and this target compile the same
-// geometry sources; only asset loading and process/file output are omitted.
+// geometry sources. Studio models can be supplied by the caller.
 namespace hltools::collision
 {
 enum class clip_type
@@ -39,5 +40,6 @@ struct result
 // -nofill because live editor maps need not be sealed. Fatal stage errors
 // throw std::runtime_error, including errors in legacytrim async workers.
 // Calls are serialized: BSP writer/portal helpers have shared scratch data.
-result compile(std::string map_text, clip_type clip = clip_type::legacy);
+result compile(std::string map_text, clip_type clip = clip_type::legacy,
+               const csg::studio_model_loader &load_model = {});
 } // namespace hltools::collision

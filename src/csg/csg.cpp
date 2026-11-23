@@ -118,7 +118,10 @@ namespace csg
         // the skins are embedded by the miptex pass below.
 #ifndef HLTOOLS_COLLISION_ONLY
         std::vector<format::mip_texture> studio_textures =
-            inject_studio_brushes(result.map, options.wad.map_path);
+            inject_studio_brushes(result.map, options.wad.map_path, options.load_studio_model);
+#else
+        if (options.load_studio_model)
+            inject_studio_brushes(result.map, {}, options.load_studio_model);
 #endif
 
         // sequential (the plane store is shared and mutated in order, so this

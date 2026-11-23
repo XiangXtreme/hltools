@@ -6,6 +6,7 @@
 #include "brush.h"
 #include "map_parser.h"
 #include "map_post.h"
+#include "studio_bsp.h"
 #include "textures.h"
 #include "wad_path.h"
 
@@ -18,6 +19,7 @@ namespace csg
         brush_build_options brush;
         wad_build_options wad;
         std::string hull_file_path;
+        studio_model_loader load_studio_model;
         vec_t brush_union_threshold = default_brush_union_threshold;
 
         // -noskyclip disables the invisible clip copy grown by sky brushes

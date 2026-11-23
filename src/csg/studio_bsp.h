@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -8,10 +9,12 @@
 
 namespace csg
 {
+    using studio_model_loader = std::function<bool(const std::string &, std::vector<byte> &)>;
+
     // Bakes every point entity carrying zhlt_studiobsp into world space
     // brushes. The entity becomes a func_wall (or its brushes join worldspawn
     // and the marker becomes info_null when zhlt_studiobsp_world is set).
     // Returns the model skins the miptex lump has to embed.
-    std::vector<format::mip_texture> inject_studio_brushes(map_source &map,
-                                                           const std::string &map_path);
+    std::vector<format::mip_texture> inject_studio_brushes(
+        map_source &map, const std::string &map_path, const studio_model_loader &load_model = {});
 }

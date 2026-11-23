@@ -468,7 +468,7 @@ namespace csg
 
         bool build_entity(map_source &map, texture_registry &registry, int entity_index,
                           int target_entity, bool world, bool bake_bsp, const std::string &map_path,
-                          int &generated)
+                          const studio_model_loader &load_model, int &generated)
         {
             map_entity &entity = map.entities[(std::size_t)entity_index];
             const std::string model_name = entity.value("model");
@@ -547,8 +547,9 @@ namespace csg
             const bool player_collision = (collision_mode == 1);
 
             std::vector<byte> data;
-            std::string resolved;
-            if (!read_model(map_path, model_name, data, resolved))
+            std::string resolved = model_name;
+            if (!(load_model ? load_model(model_name, data)
+                             : read_model(map_path, model_name, data, resolved)))
             {
                 logging::warn("zhlt_studiobsp: model '%s' not found", model_name.c_str());
                 return false;
@@ -803,8 +804,8 @@ namespace csg
         }
     }
 
-    std::vector<format::mip_texture> inject_studio_brushes(map_source &map,
-                                                           const std::string &map_path)
+    std::vector<format::mip_texture> inject_studio_brushes(
+        map_source &map, const std::string &map_path, const studio_model_loader &load_model)
     {
         texture_registry registry;
         for (const brush_side &side : map.sides)
@@ -842,7 +843,7 @@ namespace csg
                     world = false;
                 }
                 const bool built = build_entity(map, registry, i, world ? 0 : i, world, true,
-                                                map_path, generated);
+                                                map_path, load_model, generated);
                 if (!built)
                     continue;
 
@@ -859,7 +860,7 @@ namespace csg
                 }
 
                 const bool built = build_entity(map, registry, i, i, false, false,
-                                                map_path, generated);
+                                                map_path, load_model, generated);
                 if (!built)
                     continue;
 
@@ -891,7 +892,7 @@ namespace csg
                 map.entities.push_back(std::move(col_ent));
 
                 const bool built = build_entity(map, registry, i, target_entity, false, false,
-                                                map_path, generated);
+                                                map_path, load_model, generated);
                 if (!built)
                 {
                     map.entities.pop_back();

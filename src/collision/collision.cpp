@@ -12,7 +12,7 @@
 
 namespace hltools::collision
 {
-result compile(std::string map_text, clip_type clip)
+result compile(std::string map_text, clip_type clip, const csg::studio_model_loader &load_model)
 {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
@@ -29,6 +29,7 @@ result compile(std::string map_text, clip_type clip)
     };
     result output;
     csg::csg_options options;
+    options.load_studio_model = load_model;
     options.brush.clip =
         static_cast<csg::clip_type>(static_cast<int>(clip) + 1);
     auto map = csg::parse_map_text(std::move(map_text));
