@@ -23,12 +23,25 @@ namespace logging
     {
         constexpr int max_warning_len = 512;
         constexpr int max_collected_warnings = 128;
+        constexpr unsigned max_console_warnings_per_group = 5;
+
+        struct warning_group
+        {
+            std::string key;
+            std::string first_message;
+            bool has_prefix = false;
+            unsigned count = 0;
+            bool console_suppressed = false;
+        };
 
         std::mutex g_mutex;
+        std::mutex g_warning_mutex;
         std::ofstream g_file;
 
-        char g_warnings[max_collected_warnings][max_warning_len];
+        std::vector<warning_group> g_warning_groups;
         unsigned g_num_warnings = 0;
+        unsigned g_overflow_warning_groups = 0;
+        bool g_inline_progress_active = false;
         bool g_leaked = false;
         bool g_error = false;
 
@@ -45,9 +58,17 @@ namespace logging
         void emit(bool to_console, bool to_file, const char *msg)
         {
             std::lock_guard<std::mutex> lock(g_mutex);
-            if (to_console)
+            if (to_console && msg && msg[0] != '\0')
             {
+                const std::size_t len = std::strlen(msg);
+                const bool starts_cr = (msg[0] == '\r');
+                const bool ends_nl = (msg[len - 1] == '\n');
+                // A warning or status line emitted mid-progress must break away from
+                // the active inline \r progress bar instead of appending onto it.
+                if (g_inline_progress_active && !starts_cr && msg[0] != '\n')
+                    std::cout << '\n';
                 std::cout << msg << std::flush;
+                g_inline_progress_active = (starts_cr && !ends_nl);
             }
             if (to_file && g_file.is_open())
             {
@@ -79,6 +100,7 @@ namespace logging
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_file.is_open())
             g_file.close();
+        g_inline_progress_active = false;
     }
 
     void open_stage_log(const std::string &base, const char *stage)
@@ -131,15 +153,68 @@ namespace logging
     // warnings
     // ============================================================================
 
+    namespace
+    {
+        struct warning_record_result
+        {
+            bool emit_console = true;
+            bool emit_throttle_note = false;
+        };
+
+        std::string strip_trailing_line_endings(const char *message)
+        {
+            std::string clean = message ? message : "";
+            while (!clean.empty() && (clean.back() == '\n' || clean.back() == '\r'))
+                clean.pop_back();
+            return clean;
+        }
+
+        warning_record_result record_warning_internal(const std::string &clean, bool from_warn)
+        {
+            const std::size_t sep = clean.find(": ");
+            const bool has_prefix = (sep != std::string::npos && sep >= 8);
+            const std::string key = has_prefix ? clean.substr(0, sep) : clean;
+
+            std::lock_guard<std::mutex> lock(g_warning_mutex);
+            g_num_warnings++;
+
+            for (auto &group : g_warning_groups)
+            {
+                if (group.has_prefix == has_prefix && group.key == key)
+                {
+                    group.count++;
+                    if (!from_warn || group.count <= max_console_warnings_per_group)
+                        return {true, false};
+                    if (!group.console_suppressed)
+                    {
+                        group.console_suppressed = true;
+                        return {true, true};
+                    }
+                    return {false, false};
+                }
+            }
+
+            if (g_warning_groups.size() < max_collected_warnings)
+            {
+                warning_group group;
+                group.key = key;
+                group.first_message = clean;
+                group.has_prefix = has_prefix;
+                group.count = 1;
+                g_warning_groups.push_back(std::move(group));
+            }
+            else
+            {
+                g_overflow_warning_groups++;
+            }
+
+            return {true, false};
+        }
+    } // namespace
+
     void add_warning_summary(const char *message)
     {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (g_num_warnings < max_collected_warnings)
-        {
-            std::strncpy(g_warnings[g_num_warnings], message, max_warning_len - 1);
-            g_warnings[g_num_warnings][max_warning_len - 1] = '\0';
-        }
-        g_num_warnings++;
+        record_warning_internal(strip_trailing_line_endings(message), false);
     }
 
     void warn(const char *fmt, ...)
@@ -150,29 +225,73 @@ namespace logging
         vformat(buf, sizeof(buf), fmt, ap);
         va_end(ap);
 
-        add_warning_summary(buf);
+        const std::string clean = strip_trailing_line_endings(buf);
+        const warning_record_result res = record_warning_internal(clean, true);
 
-        char line[max_warning_len + 16];
-        std::snprintf(line, sizeof(line), "warning: %s\n", buf);
-        emit(true, true, line);
+        char file_line[max_warning_len + 16];
+        std::snprintf(file_line, sizeof(file_line), "warning: %s\n", clean.c_str());
+
+        if (!res.emit_console)
+        {
+            emit(false, true, file_line);
+            return;
+        }
+
+        if (res.emit_throttle_note)
+        {
+            emit(false, true, file_line);
+            char console_line[max_warning_len + 80];
+            std::snprintf(console_line, sizeof(console_line),
+                          "warning: %s (suppressing further console repeats; see logfile)\n",
+                          clean.c_str());
+            emit(true, false, console_line);
+            return;
+        }
+
+        emit(true, true, file_line);
     }
 
     unsigned warning_count()
     {
+        std::lock_guard<std::mutex> lock(g_warning_mutex);
         return g_num_warnings;
     }
 
     void print_warnings_summary()
     {
-        if (g_num_warnings == 0)
+        unsigned total_warnings = 0;
+        unsigned overflow_groups = 0;
+        std::vector<warning_group> groups;
+        {
+            std::lock_guard<std::mutex> lock(g_warning_mutex);
+            total_warnings = g_num_warnings;
+            overflow_groups = g_overflow_warning_groups;
+            groups = g_warning_groups;
+        }
+
+        if (total_warnings == 0)
             return;
-        unsigned stored = g_num_warnings < max_collected_warnings ? g_num_warnings
-                                                                   : max_collected_warnings;
-        info("\nwarnings (%u):\n", g_num_warnings);
-        for (unsigned i = 0; i < stored; i++)
-            info("  ! %s\n", g_warnings[i]);
-        if (g_num_warnings > stored)
-            info("  ... and %u more (see above)\n", g_num_warnings - stored);
+
+        info("\nwarnings (%u):\n", total_warnings);
+        for (const auto &group : groups)
+        {
+            if (group.count == 1)
+            {
+                info("  ! %s\n", group.first_message.c_str());
+            }
+            else if (group.has_prefix && group.first_message.size() > group.key.size() + 2)
+            {
+                const char *sample_detail = group.first_message.c_str() + group.key.size() + 2;
+                info("  ! %s (%ux, e.g. %s; see logfile)\n",
+                     group.key.c_str(), group.count, sample_detail);
+            }
+            else
+            {
+                info("  ! %s (%ux)\n", group.first_message.c_str(), group.count);
+            }
+        }
+        if (overflow_groups > 0)
+            info("  ... and %u more warning entries (see logfile)\n", overflow_groups);
     }
 
     // ============================================================================

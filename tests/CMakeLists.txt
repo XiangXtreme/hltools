@@ -63,6 +63,7 @@ add_hltools_unit(unit_common
         unit/common/binary_io.cpp
         unit/common/build_info.cpp
         unit/common/cmdline.cpp
+        unit/common/log.cpp
         unit/common/sha256.cpp
     LIBRARIES hltools_common
     LABEL unit.common)

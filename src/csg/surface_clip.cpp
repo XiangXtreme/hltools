@@ -558,7 +558,7 @@ namespace csg
                     }
                 }
             }
-            logging::info("legacytrim: exterior input %zu faces, %zu fragments, %zu triangles\n",
+            logging::file("legacytrim: exterior input %zu faces, %zu fragments, %zu triangles\n",
                           input_faces, exterior_fragments, triangles.size());
             return triangles;
         }
@@ -1047,7 +1047,7 @@ namespace csg
             }
             tree.planes = std::move(used_planes);
 
-            logging::info("legacytrim: compacted direct tree %zu -> %zu nodes\n",
+            logging::file("legacytrim: compacted direct tree %zu -> %zu nodes\n",
                           before, tree.nodes.size());
         }
 
@@ -1663,7 +1663,7 @@ namespace csg
                     p.dist += boundary_roof_lift * std::max(p.normal.z, (vec_t)0);
                     result.push_back(p);
                 }
-            logging::info("legacytrim: %zu boundary planes, removed %zu micro seams\n",
+            logging::file("legacytrim: %zu boundary planes, removed %zu micro seams\n",
                           result.size(), planes.size() - result.size());
             return result;
         }
@@ -1836,7 +1836,7 @@ namespace csg
                 auto clipped = clip_boundary_poly(*result, planes[(size_t)member], member);
                 if (!clipped)
                 {
-                    logging::info("legacytrim: closure clip empty member=%d step=%zu/%zu vertices=%zu\n",
+                    logging::file("legacytrim: closure clip empty member=%d step=%zu/%zu vertices=%zu\n",
                                   member, step, members.size(), result->vertices.size());
                     return nullptr;
                 }
@@ -2069,7 +2069,7 @@ namespace csg
                                candidates.size(), piece.vertices.size(), last_candidate,
                                (double)last_min, (double)last_max);
                 if (visited % 100 == 0)
-                    logging::info("legacytrim: composed %d pieces, %zu pending, %zu terms\n",
+                    logging::file("legacytrim: composed %d pieces, %zu pending, %zu terms\n",
                                   visited, pending.size(), accepted.size());
             }
 
@@ -2100,7 +2100,7 @@ namespace csg
                     terms.push_back({std::move(entry.members), entry.bounds});
                 }
             }
-            logging::info("legacytrim: %zu whole-entity terms after absorption (%d splits)\n",
+            logging::file("legacytrim: %zu whole-entity terms after absorption (%d splits)\n",
                           terms.size(), splits);
             return terms;
         }
@@ -2280,7 +2280,7 @@ namespace csg
             }
             if (fragments.empty()) return tree;
             fragment_normalize_masks(fragments, output_planes.values.size());
-            logging::info("legacytrim: %zu terms, %zu active planes, hull half %g %g %g\n",
+            logging::file("legacytrim: %zu terms, %zu active planes, hull half %g %g %g\n",
                           fragments.size(), output_planes.values.size(),
                           (double)half.x, (double)half.y, (double)half.z);
             build_tree_scratch build_scratch;
@@ -2373,7 +2373,7 @@ namespace csg
                 return tree;
 
             fragment_normalize_masks(fragments, output_planes.values.size());
-            logging::info("exacthull: %zu fragments, %zu active planes, hull half %g %g %g (%s)\n",
+            logging::file("exacthull: %zu fragments, %zu active planes, hull half %g %g %g (%s)\n",
                           fragments.size(), output_planes.values.size(),
                           (double)half.x, (double)half.y, (double)half.z,
                           mode_label);
@@ -2731,7 +2731,7 @@ namespace csg
                     model.hulls[3] = hull3.get();
                     model.valid = model.hulls[1].valid && model.hulls[3].valid;
                     if (model.valid)
-                        logging::info("exacthull convex: model %zu, %zu tris -> %zu convex hulls, hull1 %zu nodes, hull3 %zu nodes\n",
+                        logging::file("exacthull convex: model %zu, %zu tris -> %zu convex hulls, hull1 %zu nodes, hull3 %zu nodes\n",
                                       out.size() - 1, studio_triangles.size(), pieces.size(),
                                       model.hulls[1].nodes.size(), model.hulls[3].nodes.size());
                     continue;
@@ -2749,7 +2749,7 @@ namespace csg
                 model.hulls[3] = hull3.get();
                 model.valid = model.hulls[1].valid && model.hulls[3].valid;
                 if (model.valid)
-                    logging::info("exacthull: model %zu, %zu studio triangles, hull1 %zu nodes, hull3 %zu nodes (%s)\n",
+                    logging::file("exacthull: model %zu, %zu studio triangles, hull1 %zu nodes, hull3 %zu nodes (%s)\n",
                                   out.size() - 1, studio_triangles.size(),
                                   model.hulls[1].nodes.size(), model.hulls[3].nodes.size(),
                                   legacy_mode ? "legacytrim" : "simple");
@@ -2801,7 +2801,7 @@ namespace csg
             model.hulls[3] = hull3.get();
             model.valid = model.hulls[1].valid && model.hulls[3].valid;
             if (model.valid)
-                logging::info("legacytrim: model %zu, %zu exterior triangles, hull1 %zu nodes, hull3 %zu nodes\n",
+                logging::file("legacytrim: model %zu, %zu exterior triangles, hull1 %zu nodes, hull3 %zu nodes\n",
                               out.size() - 1, triangles.size(), model.hulls[1].nodes.size(), model.hulls[3].nodes.size());
         }
         return out;
