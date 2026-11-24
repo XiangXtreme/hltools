@@ -255,6 +255,27 @@ namespace csg
             return 1;
         }
 
+        void apply_entity_cliptype(map_source &map, int entity_num, int first_brush, int count)
+        {
+            if (count <= 0)
+                return;
+            const map_entity &entity = map.entities[(size_t)entity_num];
+            clip_type local = clip_type::inherit;
+            const char *value = entity.value("zhlt_cliptype");
+            if (*value && !parse_clip_type(value, local))
+            {
+                logging::warn("entity %i: unknown zhlt_cliptype '%s'; using the "
+                              "global clip type",
+                              entity_num, value);
+                local = clip_type::inherit;
+            }
+            if (local != clip_type::inherit)
+            {
+                for (int i = 0; i < count; i++)
+                    map.brushes[(size_t)first_brush + i].local_clip = (int)local;
+            }
+        }
+
         // moves a func_group or func_detail entity's brushes to the end of
         // worldspawn's block and deletes the entity, like the reference merge
         // (which ran while this entity was still the last one parsed)
@@ -265,28 +286,13 @@ namespace csg
             int world_brushes = map.entities[0].num_brushes;
             int first = entity.first_brush;
 
-            std::vector<map_brush> moved(map.brushes.begin() + first,
-                                         map.brushes.begin() + first + new_brushes);
-
             // func_detail may override the global clip type for its brushes;
             // func_group keeps inheriting, matching the reference
             if (std::strcmp(entity.value("classname"), "func_detail") == 0)
-            {
-                clip_type local = clip_type::inherit;
-                const char *value = entity.value("zhlt_cliptype");
-                if (*value && !parse_clip_type(value, local))
-                {
-                    logging::warn("entity %i: unknown zhlt_cliptype '%s'; using the "
-                                  "global clip type",
-                                  entity_num, value);
-                    local = clip_type::inherit;
-                }
-                if (local != clip_type::inherit)
-                {
-                    for (map_brush &brush : moved)
-                        brush.local_clip = (int)local;
-                }
-            }
+                apply_entity_cliptype(map, entity_num, first, new_brushes);
+
+            std::vector<map_brush> moved(map.brushes.begin() + first,
+                                         map.brushes.begin() + first + new_brushes);
 
             for (map_brush &brush : moved)
             {
@@ -471,6 +477,12 @@ namespace csg
                 add_hull_shape(map, entity_num, hull_shapes);
                 delete_hullshape_entity(map, entity_num);
                 return true;
+            }
+
+            if (std::strcmp(classname, "func_wall") == 0
+                || std::strcmp(classname, "func_wall_toggle") == 0)
+            {
+                apply_entity_cliptype(map, entity_num, entity.first_brush, entity.num_brushes);
             }
 
             if (std::fabs(entity.origin.x) > engine_entity_range + math::on_epsilon

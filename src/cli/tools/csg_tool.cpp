@@ -40,7 +40,7 @@ namespace tools
                 "  -cliptype <type>      smallest | normalized | simple | precise | legacy\n"
                 "                       legacytrim (continuous exterior surface hulls)\n"
                 "                                                       (default: simple)\n"
-                "                        func_detail may override with zhlt_cliptype\n"
+                "                        func_detail/func_wall may override with zhlt_cliptype\n"
                 "  -noclip               don't create the clipping hulls\n"
                 "  -clipmerge            merge convex legacy collision brushes before expansion\n"
                 "  -noskyclip            don't clip the world with sky brushes\n"

@@ -61,6 +61,7 @@ namespace
                  {maxs.x, mins.y, maxs.z});
 
         csg::map_brush brush;
+        brush.entity_num = 1;
         brush.first_side = 0;
         brush.num_sides = 6;
         map.brushes.push_back(brush);
@@ -240,6 +241,85 @@ suite("unit.csg.cliptype")
         expect(run_and_read_local_clip(wad_path, "func_group", "precise") == -1);
         expect(run_and_read_local_clip(wad_path, "func_detail", nullptr) == -1);
         expect(run_and_read_local_clip(wad_path, "func_detail", "bogus") == -1);
+    }
+
+    test("cliptype.func_wall and func_wall_toggle support zhlt_cliptype without merging")
+    {
+        const std::filesystem::path scratch =
+            test_support::scratch_directory("csg_cliptype_func_wall");
+        const std::string wad_path = (scratch / "textures.wad").string();
+        test_wad::write(wad_path, {"STONE"});
+
+        for (const char *classname : {"func_wall", "func_wall_toggle"})
+        {
+            capture(classname);
+            csg::csg_options options;
+            options.brush.clip = csg::clip_type::legacy;
+            options.wad.map_path = wad_path;
+            options.wad.wad_textures = true;
+
+            const csg::csg_result result =
+                csg::run_csg(make_map(wad_path, classname, "precise"), options);
+            require(result.map.entities.size() == 2);
+            expect(std::string(result.map.entities[1].value("classname")) == classname);
+            require(result.map.brushes.size() == 1);
+            expect(result.map.brushes[0].local_clip == (int)csg::clip_type::precise);
+
+            const csg::csg_result inherited =
+                csg::run_csg(make_map(wad_path, classname, "bogus"), options);
+            require(inherited.map.brushes.size() == 1);
+            expect(inherited.map.brushes[0].local_clip == -1);
+        }
+    }
+
+    test("cliptype.func_wall legacytrim keeps render geometry and builds surface clip hulls")
+    {
+        const std::filesystem::path scratch =
+            test_support::scratch_directory("csg_cliptype_func_wall_legacytrim");
+        const std::string wad_path = (scratch / "textures.wad").string();
+        test_wad::write(wad_path, {"STONE"});
+
+        auto map = make_map(wad_path, "func_wall", "legacytrim");
+        // Include a worldspawn floor brush so model 0 is worldspawn and model 1 is the func_wall.
+        csg::map_brush world_brush;
+        world_brush.entity_num = 0;
+        world_brush.first_side = (int)map.sides.size();
+        world_brush.num_sides = 6;
+        const math::vec3v wmins{-128, -128, -32};
+        const math::vec3v wmaxs{128, 128, 0};
+        add_side(map, {wmins.x, wmins.y, wmins.z}, {wmins.x, wmaxs.y, wmins.z}, {wmins.x, wmins.y, wmaxs.z});
+        add_side(map, {wmaxs.x, wmins.y, wmins.z}, {wmaxs.x, wmins.y, wmaxs.z}, {wmaxs.x, wmaxs.y, wmins.z});
+        add_side(map, {wmins.x, wmins.y, wmins.z}, {wmins.x, wmins.y, wmaxs.z}, {wmaxs.x, wmins.y, wmins.z});
+        add_side(map, {wmins.x, wmaxs.y, wmins.z}, {wmaxs.x, wmaxs.y, wmins.z}, {wmins.x, wmaxs.y, wmaxs.z});
+        add_side(map, {wmins.x, wmins.y, wmins.z}, {wmaxs.x, wmins.y, wmins.z}, {wmins.x, wmaxs.y, wmins.z});
+        add_side(map, {wmins.x, wmins.y, wmaxs.z}, {wmins.x, wmaxs.y, wmaxs.z}, {wmaxs.x, wmins.y, wmaxs.z});
+        map.brushes.insert(map.brushes.begin(), world_brush);
+        map.entities[0].first_brush = 0;
+        map.entities[0].num_brushes = 1;
+        map.entities[1].first_brush = 1;
+
+        csg::csg_options options;
+        options.brush.clip = csg::clip_type::simple;
+        options.wad.map_path = wad_path;
+        options.wad.wad_textures = true;
+
+        const csg::csg_result result = csg::run_csg(std::move(map), options);
+        require(result.map.entities.size() == 2);
+        expect(std::string(result.map.entities[1].value("classname")) == "func_wall");
+        expect(std::string(result.map.entities[1].value("zhlt_collision_only")).empty());
+        require(result.entities.size() == 2);
+        require(result.entities[1].brushes.size() == 1);
+        expect(!result.entities[1].brushes[0].hulls[0].faces.empty());
+        expect(result.entities[1].brushes[0].hulls[1].faces.empty());
+
+        const csg::intermediate_data data = csg::build_intermediate_data(result, options.brush);
+        require(data.surface_clips.size() == 2);
+        expect(!data.surface_clips[0].valid);
+        expect(data.surface_clips[1].valid);
+        expect(data.surface_clips[1].hulls[1].valid);
+        expect(data.surface_clips[1].hulls[3].valid);
+        expect(surface_contents(data.surface_clips[1].hulls[1], {32, 32, 32}) == -2);
+        expect(surface_contents(data.surface_clips[1].hulls[1], {-32, 32, 32}) == -1);
     }
 
     test("cliptype.legacytrim bounds thin roof ends for standing and ducked hulls")

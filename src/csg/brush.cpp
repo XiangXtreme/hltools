@@ -1549,6 +1549,31 @@ namespace csg
         library.shapes.push_back(std::move(shape));
     }
 
+    namespace
+    {
+        bool entity_uses_direct_surface_clip(const map_source &map, int entity_num)
+        {
+            const map_entity &entity = map.entities[(size_t)entity_num];
+            if (std::strcmp(entity.value("zhlt_collision_only"), "1") == 0)
+                return true;
+
+            bool any = false;
+            for (int i = 0; i < entity.num_brushes; i++)
+            {
+                const map_brush &member = map.brushes[(size_t)entity.first_brush + i];
+                if (member.contents == content::origin || member.contents == content::bounding_box)
+                    continue;
+                if (member.contents != content::solid || member.noclip || member.cliphull != 0
+                    || member.local_clip != (int)clip_type::legacytrim)
+                {
+                    return false;
+                }
+                any = true;
+            }
+            return any;
+        }
+    } // namespace
+
     // builds the geometry of one brush from its stored contents, mirroring the
     // reference createbrush origin and boundingbox brushes were fully built
     // during the post parse walk (their planes and texinfos already sit at the
@@ -1606,7 +1631,7 @@ namespace csg
         if (brush.entity_num > 0
             && out.surface_legacytrim
             && out.contents == content::solid
-            && std::strcmp(map.entities[(size_t)brush.entity_num].value("zhlt_collision_only"), "1") == 0)
+            && entity_uses_direct_surface_clip(map, brush.entity_num))
             return out;
 
         build_clip_hulls(brush, planes, planes, out, options);
