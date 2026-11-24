@@ -1216,6 +1216,127 @@ namespace csg
             out.split_priority = compute_split_priority(out);
             return true;
         }
+
+        void simplify_convex_piece(convex_piece &piece, int max_vertices, double min_thickness)
+        {
+            if (max_vertices <= 0)
+                return;
+            const int target = std::clamp(max_vertices, 6, 128);
+            if ((int)piece.vertices.size() <= target)
+                return;
+
+            for (int pass = 0; pass < 32 && (int)piece.vertices.size() > target; pass++)
+            {
+                const int v_count = (int)piece.vertices.size();
+                if (v_count <= 4)
+                    break;
+
+                std::vector<dvec3> pts((std::size_t)v_count);
+                dvec3 mins{1e30, 1e30, 1e30};
+                dvec3 maxs{-1e30, -1e30, -1e30};
+                for (int i = 0; i < v_count; i++)
+                {
+                    pts[(std::size_t)i] = to_dvec(piece.vertices[(std::size_t)i]);
+                    mins.x = std::min(mins.x, pts[(std::size_t)i].x);
+                    mins.y = std::min(mins.y, pts[(std::size_t)i].y);
+                    mins.z = std::min(mins.z, pts[(std::size_t)i].z);
+                    maxs.x = std::max(maxs.x, pts[(std::size_t)i].x);
+                    maxs.y = std::max(maxs.y, pts[(std::size_t)i].y);
+                    maxs.z = std::max(maxs.z, pts[(std::size_t)i].z);
+                }
+
+                std::vector<std::vector<int>> neighbors((std::size_t)v_count);
+                std::vector<dvec3> vert_normal((std::size_t)v_count);
+                std::vector<double> vert_area((std::size_t)v_count, 0.0);
+                for (const auto &tri : piece.triangles)
+                {
+                    const dvec3 &a = pts[(std::size_t)tri[0]];
+                    const dvec3 &b = pts[(std::size_t)tri[1]];
+                    const dvec3 &c = pts[(std::size_t)tri[2]];
+                    const dvec3 n = cross(b - a, c - a);
+                    const double area = 0.5 * length(n);
+                    for (int k = 0; k < 3; k++)
+                    {
+                        const int v = tri[(std::size_t)k];
+                        vert_normal[(std::size_t)v] += n;
+                        vert_area[(std::size_t)v] += area;
+                        neighbors[(std::size_t)v].push_back(tri[(std::size_t)((k + 1) % 3)]);
+                        neighbors[(std::size_t)v].push_back(tri[(std::size_t)((k + 2) % 3)]);
+                    }
+                }
+
+                struct vert_score
+                {
+                    int idx = 0;
+                    double score = 0.0;
+                };
+                std::vector<vert_score> scores((std::size_t)v_count);
+                for (int i = 0; i < v_count; i++)
+                {
+                    auto &nbs = neighbors[(std::size_t)i];
+                    std::sort(nbs.begin(), nbs.end());
+                    nbs.erase(std::unique(nbs.begin(), nbs.end()), nbs.end());
+
+                    dvec3 nb_sum{};
+                    for (int nb : nbs)
+                        nb_sum += pts[(std::size_t)nb];
+                    const dvec3 nb_center = nbs.empty() ? pts[(std::size_t)i] : nb_sum * (1.0 / (double)nbs.size());
+                    dvec3 vn = vert_normal[(std::size_t)i];
+                    if (!normalize(vn, 1e-12))
+                        vn = {0.0, 0.0, 1.0};
+
+                    const double protrusion = std::max(0.01, dot(vn, pts[(std::size_t)i] - nb_center));
+                    double s = protrusion * (1.0 + 0.1 * std::sqrt(std::max(0.0, vert_area[(std::size_t)i])));
+                    const dvec3 &p = pts[(std::size_t)i];
+                    if (std::fabs(p.x - mins.x) < 0.05 || std::fabs(p.x - maxs.x) < 0.05
+                        || std::fabs(p.y - mins.y) < 0.05 || std::fabs(p.y - maxs.y) < 0.05
+                        || std::fabs(p.z - mins.z) < 0.05 || std::fabs(p.z - maxs.z) < 0.05)
+                    {
+                        s *= 1.5;
+                    }
+                    scores[(std::size_t)i] = {i, s};
+                }
+
+                std::sort(scores.begin(), scores.end(), [](const vert_score &a, const vert_score &b) {
+                    return a.score < b.score;
+                });
+
+                const int excess = v_count - target;
+                const int drop_budget = std::max(1, std::min(excess, (excess + 1) / 2));
+                std::vector<uint8_t> dropped((std::size_t)v_count, 0);
+                std::vector<uint8_t> blocked((std::size_t)v_count, 0);
+                int drop_count = 0;
+                for (const vert_score &vs : scores)
+                {
+                    if (drop_count >= drop_budget || v_count - drop_count <= 4)
+                        break;
+                    if (blocked[(std::size_t)vs.idx])
+                        continue;
+                    dropped[(std::size_t)vs.idx] = 1;
+                    drop_count++;
+                    for (int nb : neighbors[(std::size_t)vs.idx])
+                        blocked[(std::size_t)nb] = 1;
+                }
+                if (drop_count == 0)
+                    break;
+
+                std::vector<dvec3> remaining;
+                remaining.reserve((std::size_t)(v_count - drop_count));
+                for (int i = 0; i < v_count; i++)
+                {
+                    if (!dropped[(std::size_t)i])
+                        remaining.push_back(pts[(std::size_t)i]);
+                }
+
+                convex_piece rebuilt;
+                if (!build_hull_dvec(remaining, rebuilt, min_thickness, nullptr)
+                    || (int)rebuilt.vertices.size() >= v_count)
+                {
+                    break;
+                }
+                piece = std::move(rebuilt);
+            }
+        }
     }
 
     bool build_convex_hull_3d(
@@ -1507,6 +1628,8 @@ namespace csg
         result.reserve(nodes.size());
         for (decomp_node &n : nodes)
         {
+            if (options.max_hull_vertices > 0)
+                simplify_convex_piece(n.hull, options.max_hull_vertices, min_thickness);
             if (n.hull.vertices.size() >= 4 && n.hull.planes.size() >= 4)
                 result.push_back(std::move(n.hull));
         }

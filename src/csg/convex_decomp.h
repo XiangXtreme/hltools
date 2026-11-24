@@ -19,6 +19,7 @@ namespace csg
         double concavity = 2.0;
         double min_thickness = 1.0;
         int plane_candidates = 6;
+        int max_hull_vertices = 0; // 0 = unlimited; >0 caps per-hull vertices (>= 6)
     };
 
     struct convex_piece_plane
