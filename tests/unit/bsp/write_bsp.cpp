@@ -24,12 +24,14 @@ namespace
 
     int engine_contents(const format::map_data &map, int head, const math::vec3v &point)
     {
-        // SV_HullPointContents and player movement use the coordinate alone
-        // for axial planes; a negative axial normal is not consulted.
+        // SV_HullPointContents / PM_HullPointContents require every visited
+        // clipnode index to stay within [hull->firstclipnode, numclipnodes - 1],
+        // where submodels set hull->firstclipnode = model.headnode[hull].
         int node = head;
         for (size_t steps = 0; node >= 0; steps++)
         {
             require(steps < map.clipnodes.size());
+            require(node >= head);
             require((size_t)node < map.clipnodes.size());
             const auto &clip = map.clipnodes[(size_t)node];
             require(clip.planenum >= 0);
@@ -40,6 +42,31 @@ namespace
             node = clip.children[distance < 0 ? 1 : 0];
         }
         return node;
+    }
+
+    void verify_hull_node_bounds(const format::map_data &map, int head)
+    {
+        if (head < 0) return;
+        std::vector<int> stack{head};
+        std::vector<uint8_t> seen(map.clipnodes.size(), 0);
+        while (!stack.empty())
+        {
+            const int node = stack.back();
+            stack.pop_back();
+            require(node >= head);
+            require((size_t)node < map.clipnodes.size());
+            if (seen[(size_t)node]) continue;
+            seen[(size_t)node] = 1;
+            const auto &clip = map.clipnodes[(size_t)node];
+            for (const int child : clip.children)
+            {
+                if (child >= 0)
+                {
+                    require(child >= head);
+                    stack.push_back(child);
+                }
+            }
+        }
     }
 } // namespace
 
@@ -73,15 +100,16 @@ test("write_bsp preserves direct surface collision across the large tree boundar
 
         bsp::finish_bsp_file(state);
         expect(map.clipnodes.size() == (size_t)(1 + 2 * count));
-        expect(map.models[1].headnode[1] == count);
-        expect(map.models[1].headnode[2] == count);
-        expect(map.models[1].headnode[3] == 2 * count);
+        expect(map.models[1].headnode[1] == 1);
+        expect(map.models[1].headnode[2] == 1);
+        expect(map.models[1].headnode[3] == 1 + count);
         expect(map.clipnodes[0].children[0] == bsp::contents_empty);
         expect(map.clipnodes[0].children[1] == bsp::contents_empty);
 
         for (int hull = 1; hull <= 3; hull++)
         {
             capture(hull);
+            verify_hull_node_bounds(map, map.models[1].headnode[hull]);
             for (const auto point : {math::vec3v{0, 0, 0},
                                      {-11, 0, 0},
                                      {41, 0, 0},
@@ -139,6 +167,7 @@ test("write_bsp deduplicates direct surface planes across hulls and models")
     for (size_t m = 1; m <= 2; m++)
         for (int hull = 1; hull <= 3; hull++)
         {
+            verify_hull_node_bounds(map, map.models[m].headnode[hull]);
             expect(engine_contents(map, map.models[m].headnode[hull], {0, 0, 0}) ==
                    bsp::contents_solid);
             expect(engine_contents(map, map.models[m].headnode[hull], {-11, 0, 0}) ==
@@ -146,7 +175,7 @@ test("write_bsp deduplicates direct surface planes across hulls and models")
         }
 }
 
-test("write_bsp merges identical direct surface clipnodes when optimization is enabled")
+test("write_bsp merges identical direct surface clipnodes per hull while keeping headnode smallest")
 {
     const auto root = test_support::scratch_directory("bsp_direct_surface_clipnode_merge");
     format::map_data map;
@@ -161,24 +190,50 @@ test("write_bsp merges identical direct surface clipnodes when optimization is e
     state.options.noopt = false;
     state.options.nobrink = true;
 
+    // Build a 3-plane tree whose two branches reference two identical child
+    // subtrees (nodes 0 and 1). Intra-hull deduplication collapses the 5 raw
+    // nodes down to 4 while keeping every child >= head across all models/hulls.
+    auto dup_tree = []() {
+        direct_clip::tree tree;
+        tree.planes = {{{1, 0, 0}, 0}, {{0, 1, 0}, 10}, {{0, 0, 1}, 20}};
+        tree.nodes = {
+            {1, bsp::contents_empty, bsp::contents_solid}, // 0: leaf-split S (copy A)
+            {1, bsp::contents_empty, bsp::contents_solid}, // 1: identical copy B
+            {2, 0, bsp::contents_empty},                   // 2: front branch -> S / empty
+            {2, 1, bsp::contents_solid},                   // 3: back branch  -> S / solid
+            {0, 2, 3},                                     // 4: root
+        };
+        tree.head = 4;
+        tree.mins = {-16, -16, -16};
+        tree.maxs = {16, 32, 32};
+        tree.valid = true;
+        return tree;
+    };
+
     state.surface_clips.resize(3);
     for (size_t m = 1; m <= 2; m++)
     {
         auto &direct = state.surface_clips[m];
-        direct.hulls[1] = box_tree(6);
-        direct.hulls[3] = box_tree(6);
+        direct.hulls[1] = dup_tree();
+        direct.hulls[3] = dup_tree();
         direct.valid = true;
     }
 
     bsp::finish_bsp_file(state);
-    expect(map.planes.size() == 6);
-    expect(map.clipnodes.size() == 7);
+    expect(map.planes.size() == 3);
+    // 1 world node + 4 isolated (model, hull) trees * 4 merged nodes each = 17 clipnodes.
+    expect(map.clipnodes.size() == 17);
     for (size_t m = 1; m <= 2; m++)
         for (int hull = 1; hull <= 3; hull++)
         {
-            expect(engine_contents(map, map.models[m].headnode[hull], {0, 0, 0}) ==
+            verify_hull_node_bounds(map, map.models[m].headnode[hull]);
+            expect(engine_contents(map, map.models[m].headnode[hull], {-5, 5, 25}) ==
                    bsp::contents_solid);
-            expect(engine_contents(map, map.models[m].headnode[hull], {-11, 0, 0}) ==
+            expect(engine_contents(map, map.models[m].headnode[hull], {5, 15, 25}) ==
+                   bsp::contents_empty);
+            expect(engine_contents(map, map.models[m].headnode[hull], {-5, 5, 15}) ==
+                   bsp::contents_solid);
+            expect(engine_contents(map, map.models[m].headnode[hull], {5, 5, 15}) ==
                    bsp::contents_empty);
         }
 }
