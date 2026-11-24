@@ -846,4 +846,53 @@ suite("unit.csg.studio_bsp")
         expect(data.surface_clips[1].hulls[3].valid);
         expect(!data.surface_clips[1].hulls[1].nodes.empty());
     }
+
+    test("convex_decomp separates compound tank (cylinder with micro-gap cap + box + 4 legs) into 6 intact primitives")
+    {
+        auto push_quad = [](std::vector<csg::decomp_triangle> &tris,
+                            const math::vec3v &a, const math::vec3v &b,
+                            const math::vec3v &c, const math::vec3v &d) {
+            tris.push_back({{a, b, c}});
+            tris.push_back({{a, c, d}});
+        };
+        auto push_box = [&](std::vector<csg::decomp_triangle> &tris,
+                            const math::vec3v &lo, const math::vec3v &hi) {
+            push_quad(tris, {lo.x, lo.y, hi.z}, {hi.x, lo.y, hi.z}, {hi.x, hi.y, hi.z}, {lo.x, hi.y, hi.z});
+            push_quad(tris, {lo.x, hi.y, lo.z}, {hi.x, hi.y, lo.z}, {hi.x, lo.y, lo.z}, {lo.x, lo.y, lo.z});
+            push_quad(tris, {lo.x, lo.y, lo.z}, {hi.x, lo.y, lo.z}, {hi.x, lo.y, hi.z}, {lo.x, lo.y, hi.z});
+            push_quad(tris, {hi.x, hi.y, lo.z}, {lo.x, hi.y, lo.z}, {lo.x, hi.y, hi.z}, {hi.x, hi.y, hi.z});
+            push_quad(tris, {lo.x, hi.y, lo.z}, {lo.x, lo.y, lo.z}, {lo.x, lo.y, hi.z}, {lo.x, lo.y, hi.z});
+            push_quad(tris, {hi.x, lo.y, lo.z}, {hi.x, hi.y, lo.z}, {hi.x, hi.y, hi.z}, {hi.x, lo.y, hi.z});
+        };
+
+        std::vector<csg::decomp_triangle> tris;
+        // Main box + 4 legs
+        push_box(tris, {-64, -64, -122}, {64, 64, -26});
+        push_box(tris, {-60, -60, -135}, {-52, -52, -122});
+        push_box(tris, { 52, -60, -135}, { 60, -52, -122});
+        push_box(tris, {-60,  52, -135}, {-52,  60, -122});
+        push_box(tris, { 52,  52, -135}, { 60,  60, -122});
+        // Top octagonal cylinder wall + detached top cap with 0.02 quantization seam
+        const int sides = 8;
+        const double r = 48.0;
+        for (int i = 0; i < sides; i++)
+        {
+            const double a0 = 6.28318530718 * i / sides;
+            const double a1 = 6.28318530718 * ((i + 1) % sides) / sides;
+            const math::vec3v b0{r * std::cos(a0), r * std::sin(a0), -26.0};
+            const math::vec3v b1{r * std::cos(a1), r * std::sin(a1), -26.0};
+            const math::vec3v t0{r * std::cos(a0), r * std::sin(a0), -8.02};
+            const math::vec3v t1{r * std::cos(a1), r * std::sin(a1), -8.02};
+            push_quad(tris, b0, b1, t1, t0);
+            const math::vec3v c0{r * std::cos(a0), r * std::sin(a0), -8.0};
+            const math::vec3v c1{r * std::cos(a1), r * std::sin(a1), -8.0};
+            tris.push_back({{{0.0, 0.0, -8.0}, c0, c1}});
+        }
+
+        csg::convex_decomp_options opts;
+        opts.max_hulls = 16;
+        opts.concavity = 2.0;
+        const auto pieces = csg::decompose_triangles_convex(tris, opts);
+        expect(pieces.size() == 6);
+    }
 }

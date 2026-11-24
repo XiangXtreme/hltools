@@ -1102,15 +1102,23 @@ namespace csg
             }
         }
 
-        // Partition triangles into vertex-welded connected components.
+        // Partition triangles into vertex-welded connected components (3x3x3 neighbor probe).
         std::vector<std::vector<int>> find_connected_components(const std::vector<work_tri> &tris)
         {
             if (tris.empty())
                 return {};
 
-            const double inv_cell = 100.0; // 0.01 unit weld cell
-            std::unordered_map<cell_key, int, cell_hash> vert_to_first_tri;
-            vert_to_first_tri.reserve(tris.size() * 3);
+            constexpr double weld_tol = 0.08;
+            constexpr double weld_tol_sq = weld_tol * weld_tol;
+            const double inv_cell = 1.0 / weld_tol;
+
+            struct hash_entry
+            {
+                dvec3 pt;
+                int tri = -1;
+            };
+            std::unordered_map<cell_key, std::vector<hash_entry>, cell_hash> grid;
+            grid.reserve(tris.size() * 3);
 
             std::vector<int> parent(tris.size());
             std::iota(parent.begin(), parent.end(), 0);
@@ -1134,14 +1142,28 @@ namespace csg
                 for (int k = 0; k < 3; k++)
                 {
                     const dvec3 &p = tris[(std::size_t)ti].p[k];
-                    const cell_key key{
-                        (std::int64_t)std::llround(p.x * inv_cell),
-                        (std::int64_t)std::llround(p.y * inv_cell),
-                        (std::int64_t)std::llround(p.z * inv_cell)
-                    };
-                    const auto [it, inserted] = vert_to_first_tri.emplace(key, ti);
-                    if (!inserted)
-                        unite(it->second, ti);
+                    const std::int64_t gx = (std::int64_t)std::llround(p.x * inv_cell);
+                    const std::int64_t gy = (std::int64_t)std::llround(p.y * inv_cell);
+                    const std::int64_t gz = (std::int64_t)std::llround(p.z * inv_cell);
+
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        for (int dy = -1; dy <= 1; dy++)
+                        {
+                            for (int dz = -1; dz <= 1; dz++)
+                            {
+                                const auto it = grid.find({gx + dx, gy + dy, gz + dz});
+                                if (it == grid.end())
+                                    continue;
+                                for (const hash_entry &e : it->second)
+                                {
+                                    if (length_sq(e.pt - p) <= weld_tol_sq)
+                                        unite(e.tri, ti);
+                                }
+                            }
+                        }
+                    }
+                    grid[{gx, gy, gz}].push_back({p, ti});
                 }
             }
 
@@ -1272,12 +1294,12 @@ namespace csg
                 continue;
 
             const double parent_vol = std::max(parent.hull.volume, 1e-6);
-            double best_cost = parent_vol * 0.995; // must reduce convex hull volume >= 0.5%
+            double best_cost = parent_vol * 0.998;
             bool found_split = false;
             decomp_node best_left;
             decomp_node best_right;
 
-            auto try_candidate_nodes = [&](std::vector<work_tri> &&lt, std::vector<work_tri> &&rt) {
+            auto try_candidate_nodes = [&](std::vector<work_tri> &&lt, std::vector<work_tri> &&rt, bool component_split) {
                 if (lt.empty() || rt.empty())
                     return;
                 decomp_node left_node;
@@ -1289,138 +1311,183 @@ namespace csg
 
                 const double child_vol = left_node.hull.volume + right_node.hull.volume;
                 const double child_conc = std::max(left_node.conc.max_depth, right_node.conc.max_depth);
-                // Prefer minimizing child convex volume; break ties/near-planar sheets using concavity reduction.
-                const bool shrinks_volume = child_vol < best_cost;
-                const bool improves_flat_concavity =
-                    child_vol <= parent_vol * 1.005 && child_conc < parent.conc.max_depth * 0.75
+                const bool shrinks_volume = child_vol < (component_split ? best_cost * 1.001 : best_cost);
+                const bool improves_concavity =
+                    child_vol <= parent_vol * 1.005
+                    && child_conc < parent.conc.max_depth * (component_split ? 0.9 : 0.75)
                     && (!found_split || child_vol < best_cost * 1.01);
-                if (shrinks_volume || improves_flat_concavity)
+                if (shrinks_volume || improves_concavity)
                 {
-                    best_cost = child_vol;
+                    best_cost = std::min(best_cost, child_vol);
                     best_left = std::move(left_node);
                     best_right = std::move(right_node);
                     found_split = true;
                 }
             };
 
-            // Candidate 0: Disconnected component bipartition (separates multi-part props cleanly).
+            const auto pca = compute_pca_axes(parent.tris);
+
+            // Candidate 0: Component-preserving splits (never slice through intact disjoint primitives).
             const auto components = find_connected_components(parent.tris);
             if (components.size() >= 2)
             {
-                std::vector<uint8_t> in_first(parent.tris.size(), 0);
-                for (int ti : components[0])
-                    in_first[(std::size_t)ti] = 1;
-                std::vector<work_tri> lt;
-                std::vector<work_tri> rt;
-                lt.reserve(components[0].size());
-                rt.reserve(parent.tris.size() - components[0].size());
-                for (std::size_t ti = 0; ti < parent.tris.size(); ti++)
+                std::vector<dvec3> comp_centroids(components.size());
+                for (std::size_t ci = 0; ci < components.size(); ci++)
                 {
-                    if (in_first[ti]) lt.push_back(parent.tris[ti]);
-                    else rt.push_back(parent.tris[ti]);
-                }
-                try_candidate_nodes(std::move(lt), std::move(rt));
-            }
-
-            // Collect candidate split normals: PCA axes + distinct world axes.
-            std::vector<dvec3> axes;
-            const auto pca = compute_pca_axes(parent.tris);
-            auto add_axis = [&](dvec3 a) {
-                if (!normalize(a, 1e-12))
-                    return;
-                for (const dvec3 &ex : axes)
-                {
-                    if (std::fabs(dot(ex, a)) > 0.99)
-                        return;
-                }
-                axes.push_back(a);
-            };
-            add_axis(pca[0]);
-            add_axis(pca[1]);
-            add_axis(pca[2]);
-            add_axis({1.0, 0.0, 0.0});
-            add_axis({0.0, 1.0, 0.0});
-            add_axis({0.0, 0.0, 1.0});
-
-            struct split_plane
-            {
-                dvec3 n;
-                double d = 0.0;
-            };
-            std::vector<split_plane> candidates;
-            auto add_plane = [&](dvec3 n, double d) {
-                if (!normalize(n, 1e-12))
-                    return;
-                for (const split_plane &sp : candidates)
-                {
-                    const double alignment = dot(sp.n, n);
-                    if (alignment > 0.996 && std::fabs(sp.d - d) < 0.25)
-                        return;
-                    if (alignment < -0.996 && std::fabs(sp.d + d) < 0.25)
-                        return;
-                }
-                candidates.push_back({n, d});
-            };
-
-            for (const dvec3 &axis : axes)
-            {
-                double lo = std::numeric_limits<double>::max();
-                double hi = -std::numeric_limits<double>::max();
-                for (const work_tri &t : parent.tris)
-                {
-                    for (int k = 0; k < 3; k++)
+                    dvec3 sum{};
+                    double wsum = 0.0;
+                    for (int ti : components[ci])
                     {
-                        const double p = dot(axis, t.p[k]);
-                        lo = std::min(lo, p);
-                        hi = std::max(hi, p);
+                        const work_tri &t = parent.tris[(std::size_t)ti];
+                        const dvec3 c = (t.p[0] + t.p[1] + t.p[2]) * (1.0 / 3.0);
+                        sum += c * t.area;
+                        wsum += t.area;
+                    }
+                    comp_centroids[ci] = wsum > 1e-12 ? sum * (1.0 / wsum) : dvec3{};
+                }
+
+                auto eval_component_partition = [&](const std::vector<std::size_t> &left_comps) {
+                    std::vector<uint8_t> in_left(parent.tris.size(), 0);
+                    for (std::size_t ci : left_comps)
+                        for (int ti : components[ci])
+                            in_left[(std::size_t)ti] = 1;
+                    std::vector<work_tri> lt;
+                    std::vector<work_tri> rt;
+                    for (std::size_t ti = 0; ti < parent.tris.size(); ti++)
+                    {
+                        if (in_left[ti]) lt.push_back(parent.tris[ti]);
+                        else rt.push_back(parent.tris[ti]);
+                    }
+                    try_candidate_nodes(std::move(lt), std::move(rt), true);
+                };
+
+                // Try isolating each of the largest components individually.
+                const std::size_t isolate_limit = std::min<std::size_t>(components.size(), 12);
+                for (std::size_t ci = 0; ci < isolate_limit; ci++)
+                    eval_component_partition({ci});
+
+                // Try spatial centroid sweeps along X, Y, Z, and PCA0.
+                const dvec3 sweep_axes[4] = {
+                    {1.0, 0.0, 0.0},
+                    {0.0, 1.0, 0.0},
+                    {0.0, 0.0, 1.0},
+                    pca[0]
+                };
+                for (const dvec3 &axis : sweep_axes)
+                {
+                    std::vector<std::size_t> order(components.size());
+                    std::iota(order.begin(), order.end(), 0);
+                    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+                        return dot(axis, comp_centroids[a]) < dot(axis, comp_centroids[b]);
+                    });
+                    const std::size_t step = order.size() > 24 ? (order.size() + 23) / 24 : 1;
+                    for (std::size_t cut = step; cut < order.size(); cut += step)
+                    {
+                        std::vector<std::size_t> prefix(order.begin(), order.begin() + (std::ptrdiff_t)cut);
+                        eval_component_partition(prefix);
                     }
                 }
-                const double span = hi - lo;
-                if (span <= 0.25)
-                    continue;
-                for (int s = 1; s <= plane_cuts; s++)
+            }
+
+            if (!found_split)
+            {
+                // Collect candidate split normals: PCA axes + distinct world axes.
+                std::vector<dvec3> axes;
+                auto add_axis = [&](dvec3 a) {
+                    if (!normalize(a, 1e-12))
+                        return;
+                    for (const dvec3 &ex : axes)
+                    {
+                        if (std::fabs(dot(ex, a)) > 0.99)
+                            return;
+                    }
+                    axes.push_back(a);
+                };
+                add_axis(pca[0]);
+                add_axis(pca[1]);
+                add_axis(pca[2]);
+                add_axis({1.0, 0.0, 0.0});
+                add_axis({0.0, 1.0, 0.0});
+                add_axis({0.0, 0.0, 1.0});
+
+                struct split_plane
                 {
-                    const double frac = (double)s / (double)(plane_cuts + 1);
-                    add_plane(axis, lo + frac * span);
+                    dvec3 n;
+                    double d = 0.0;
+                };
+                std::vector<split_plane> candidates;
+                auto add_plane = [&](dvec3 n, double d) {
+                    if (!normalize(n, 1e-12))
+                        return;
+                    for (const split_plane &sp : candidates)
+                    {
+                        const double alignment = dot(sp.n, n);
+                        if (alignment > 0.996 && std::fabs(sp.d - d) < 0.25)
+                            return;
+                        if (alignment < -0.996 && std::fabs(sp.d + d) < 0.25)
+                            return;
+                    }
+                    candidates.push_back({n, d});
+                };
+
+                for (const dvec3 &axis : axes)
+                {
+                    double lo = std::numeric_limits<double>::max();
+                    double hi = -std::numeric_limits<double>::max();
+                    for (const work_tri &t : parent.tris)
+                    {
+                        for (int k = 0; k < 3; k++)
+                        {
+                            const double p = dot(axis, t.p[k]);
+                            lo = std::min(lo, p);
+                            hi = std::max(hi, p);
+                        }
+                    }
+                    const double span = hi - lo;
+                    if (span <= 0.25)
+                        continue;
+                    for (int s = 1; s <= plane_cuts; s++)
+                    {
+                        const double frac = (double)s / (double)(plane_cuts + 1);
+                        add_plane(axis, lo + frac * span);
+                    }
+                    const double deep_proj = dot(axis, parent.conc.deepest_point);
+                    if (deep_proj > lo + 0.1 && deep_proj < hi - 0.1)
+                        add_plane(axis, deep_proj);
                 }
-                // Also cut right through the deepest concave point along this axis.
-                const double deep_proj = dot(axis, parent.conc.deepest_point);
-                if (deep_proj > lo + 0.1 && deep_proj < hi - 0.1)
-                    add_plane(axis, deep_proj);
-            }
 
-            // Add up to 6 dominant concave-region triangle planes (exact cuts for L/step shapes).
-            struct tri_score
-            {
-                dvec3 normal;
-                double dist;
-                double weight;
-            };
-            std::vector<tri_score> reentrant_tris;
-            for (const work_tri &t : parent.tris)
-            {
-                const dvec3 centroid = (t.p[0] + t.p[1] + t.p[2]) * (1.0 / 3.0);
-                const double clr = point_clearance_in_hull(parent.hull, centroid);
-                if (clr > concavity_limit * 0.25)
-                    reentrant_tris.push_back({t.normal, dot(t.normal, t.p[0]), t.area * (1.0 + clr)});
-            }
-            std::sort(reentrant_tris.begin(), reentrant_tris.end(), [](const tri_score &a, const tri_score &b) {
-                return a.weight > b.weight;
-            });
-            const std::size_t prev_cands = candidates.size();
-            for (const tri_score &ts : reentrant_tris)
-            {
-                if (candidates.size() - prev_cands >= 6)
-                    break;
-                add_plane(ts.normal, ts.dist);
-            }
+                struct tri_score
+                {
+                    dvec3 normal;
+                    double dist;
+                    double weight;
+                };
+                std::vector<tri_score> reentrant_tris;
+                for (const work_tri &t : parent.tris)
+                {
+                    const dvec3 centroid = (t.p[0] + t.p[1] + t.p[2]) * (1.0 / 3.0);
+                    const double clr = point_clearance_in_hull(parent.hull, centroid);
+                    if (clr > concavity_limit * 0.25)
+                        reentrant_tris.push_back({t.normal, dot(t.normal, t.p[0]), t.area * (1.0 + clr)});
+                }
+                std::sort(reentrant_tris.begin(), reentrant_tris.end(), [](const tri_score &a, const tri_score &b) {
+                    return a.weight > b.weight;
+                });
+                const std::size_t prev_cands = candidates.size();
+                for (const tri_score &ts : reentrant_tris)
+                {
+                    if (candidates.size() - prev_cands >= 10)
+                        break;
+                    add_plane(ts.normal, ts.dist);
+                }
 
-            std::vector<work_tri> lt;
-            std::vector<work_tri> rt;
-            for (const split_plane &sp : candidates)
-            {
-                split_triangles_by_plane(parent.tris, sp.n, sp.d, lt, rt);
-                try_candidate_nodes(std::move(lt), std::move(rt));
+                std::vector<work_tri> lt;
+                std::vector<work_tri> rt;
+                for (const split_plane &sp : candidates)
+                {
+                    split_triangles_by_plane(parent.tris, sp.n, sp.d, lt, rt);
+                    try_candidate_nodes(std::move(lt), std::move(rt), false);
+                }
             }
 
             if (!found_split)
