@@ -140,6 +140,7 @@ namespace cli
             {"-dumpintermediates", 0, 0, false, false},
             {"--dump-intermediates", 0, 0, false, false},
             {"-previewcache", 0, 1, false, false},
+            {"-open-preview", 0, 0, false, false},
             {"-previewfastvis", 0, 0, false, false},
             {"-embedsource", 0, 0, false, false},
             {"--embed-source", 0, 0, false, false},

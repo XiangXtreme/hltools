@@ -127,6 +127,7 @@ namespace tools
                 "  -noembedsource        disable source embedding, overriding -embedsource\n"
                 "  -nochart              skip the bsp usage chart\n"
                 "  -norad                write the BSP after VIS, without baked lighting\n"
+                "  -open-preview         write an unlit editor BSP without world fill or VIS\n"
                 "  -threads <n>          worker threads             (default: all cores)\n"
                 "\n"
                 "common picks: -fast for iteration builds, -extra -gpu for\n"
@@ -205,7 +206,8 @@ namespace tools
             print_compile_help();
             return want_help ? 0 : 1;
         }
-        const bool bake_lighting = !args.has("-norad");
+        const bool open_preview = args.has("-open-preview");
+        const bool bake_lighting = !open_preview && !args.has("-norad");
 
         std::string map_path = fs::with_extension(args.map_name(), ".map");
         std::string base = fs::strip_extension(map_path);
@@ -269,6 +271,8 @@ namespace tools
                        "in a unified compile");
         bool optimize_lights = !csg_args.has("-nolightopt");
         bsp::bsp_options bsp_options = parse_bsp_options(bsp_args);
+        if (open_preview)
+            bsp_options.nofill = true;
         vis::vis_options vis_options = parse_vis_options(vis_args, base + ".prt");
         rad::rad_options rad_options = parse_rad_options(
             rad_args, rad_arguments.argc(), rad_arguments.argv.data(), base);
@@ -276,7 +280,7 @@ namespace tools
 
         auto start = std::chrono::steady_clock::now();
 
-        preview_cache cache(args.value("-previewcache", ""), source_text, source,
+        preview_cache cache(open_preview ? "" : args.value("-previewcache", ""), source_text, source,
                             csg_options, argc, argv);
         format::map_data map;
         if (cache.restore(map, base))
@@ -330,9 +334,13 @@ namespace tools
                 return 1;
             }
 
-            // ---- vis (portals via prt for now) -------------------------------
-            vis::run_vis(map, vis_options);
-            cache.save(map, base);
+            // An open world has no portal file. Keep visibility empty so the preview
+            // runtime uses conservative visibility for the BSP.
+            if (!open_preview)
+            {
+                vis::run_vis(map, vis_options);
+                cache.save(map, base);
+            }
         }
 
         if (!bake_lighting)
