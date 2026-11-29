@@ -126,6 +126,7 @@ namespace tools
                 "  -embedsource          embed the map source in the BSP (default: off)\n"
                 "  -noembedsource        disable source embedding, overriding -embedsource\n"
                 "  -nochart              skip the bsp usage chart\n"
+                "  -norad                write the BSP after VIS, without baked lighting\n"
                 "  -threads <n>          worker threads             (default: all cores)\n"
                 "\n"
                 "common picks: -fast for iteration builds, -extra -gpu for\n"
@@ -204,6 +205,7 @@ namespace tools
             print_compile_help();
             return want_help ? 0 : 1;
         }
+        const bool bake_lighting = !args.has("-norad");
 
         std::string map_path = fs::with_extension(args.map_name(), ".map");
         std::string base = fs::strip_extension(map_path);
@@ -296,7 +298,7 @@ namespace tools
 
             // rad still reads the textures from the temp wad on disk (phase 2
             // hands them over in memory)
-            if (!fs::write_all(base + ".wa_", result.temp_wad.data(), result.temp_wad.size()))
+            if (bake_lighting && !fs::write_all(base + ".wa_", result.temp_wad.data(), result.temp_wad.size()))
                 err::fatal("could not write '%s'", (base + ".wa_").c_str());
 
             map = csg::build_bsp_data(result, optimize_lights);
@@ -331,6 +333,18 @@ namespace tools
             // ---- vis (portals via prt for now) -------------------------------
             vis::run_vis(map, vis_options);
             cache.save(map, base);
+        }
+
+        if (!bake_lighting)
+        {
+            if (embed_source)
+                attach_embedded_source(map, source_bytes, compile_parameters, {});
+            if (!format::bsp_file::write(bsp_path, map))
+                err::fatal("could not write bsp '%s'", bsp_path.c_str());
+            const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+            logging::done(elapsed.count());
+            logging::close();
+            return logging::had_error() ? 1 : 0;
         }
 
         // ---- rad -----------------------------------------------------------
