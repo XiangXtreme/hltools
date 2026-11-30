@@ -63,7 +63,7 @@ def invoke(command, directory):
 def verify_lighting_merge(cli, worker, directory):
     source, _ = fixture(directory)
     bsp = source.with_suffix(".bsp")
-    flags = ["-fast", "-threads", "2"]
+    flags = ["-fast", "-threads", "1"]
     invoke([cli, "compile", *flags, "-require-baked-lighting", source], directory)
     baseline = directory / "baseline.bsp"
     bsp.rename(baseline)
@@ -88,7 +88,9 @@ def verify_lighting_merge(cli, worker, directory):
         assert b"Building direct lighting" not in log
         vanilla, bspx = unpack(bsp.read_bytes())
         unlit, _ = unpack(raw_unlit)
-        assert all(a == b for i, (a, b) in enumerate(zip(vanilla, unlit)) if i not in (7, 8))
+        differing_lumps = [i for i, (a, b) in enumerate(zip(vanilla, unlit))
+                           if i not in (7, 8) and a != b]
+        assert not differing_lumps, f"Unexpected changes to vanilla BSP lumps {differing_lumps}"
         faces = struct.iter_unpack("<Hhihh4Bi", vanilla[7])
         for face, old in zip(faces, struct.iter_unpack("<Hhihh4Bi", unlit[7]), strict=True):
             assert face[:5] == old[:5]

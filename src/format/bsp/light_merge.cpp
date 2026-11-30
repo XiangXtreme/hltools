@@ -240,7 +240,9 @@ namespace format
                 for (std::size_t slot = surface.styles; slot < max_lightmaps; ++slot)
                     if (f.styles[slot] != unused_style)
                         return fail("noncontiguous face lighting styles", i);
-                if (f.lightofs < 0 || surface.styles == 0
+                // RAD can cull every style on a dark face, keeping its
+                // original position in the lump with a zero-length range.
+                if (f.lightofs < 0
                     || std::size_t(f.lightofs) > map.lighting.size()
                     || surface.styles * surface.rgb_size > map.lighting.size() - f.lightofs)
                     return fail("invalid face lighting range", i);

@@ -128,6 +128,21 @@ suite("unit.format.bsp_light_merge")
         expect(!format::validate_lighting(baseline, error));
     }
 
+    test("a dark RAD face can have a bounded zero-length range")
+    {
+        auto current = fixture();
+        auto baseline = current;
+        baseline.faces[0].lightofs = 3;
+        baseline.lighting.resize(3);
+        std::string error;
+        format::light_merge_report report;
+        expect(format::validate_lighting(baseline, error));
+        require(format::merge_lighting(current, baseline, {80, 80, 80}, report, error));
+        expect(report.ambient == 1);
+        baseline.faces[0].lightofs = 4;
+        expect(!format::validate_lighting(baseline, error));
+    }
+
     test("reads known metadata version and rejects unknown or truncated schemas")
     {
         format::lighting_preview_info info;
