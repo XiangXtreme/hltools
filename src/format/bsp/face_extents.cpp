@@ -23,18 +23,19 @@ namespace format
         std::int32_t numtextures;
         if (!textures.i32(numtextures))
             return texinfo;
-        if (miptex < 0 || miptex >= numtextures)
+        if (miptex < 0 || miptex >= numtextures
+            || (size_t)numtextures > (map.textures.size() - 4) / 4)
             return texinfo;
         std::int32_t offset;
         if (!textures.i32_at(4 + (size_t)miptex * 4, offset))
             return texinfo;
-        if (offset < 0 || offset < 4 + numtextures * 4
+        if (offset < 0 || (size_t)offset < 4 + (size_t)numtextures * 4
             || (size_t)offset > map.textures.size()
             || map.textures.size() - (size_t)offset < sizeof(miptex_t))
             return texinfo;
 
-        char name[16];
-        str::copy(name, sizeof(name), (const char *)(map.textures.data() + offset));
+        char name[17]{};
+        std::memcpy(name, map.textures.data() + offset, 16);
         if (!(std::strlen(name) >= 6 && str::istarts_with(&name[1], "_rad")
               && '0' <= name[5] && name[5] <= '9'))
         {

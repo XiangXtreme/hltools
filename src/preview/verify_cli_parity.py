@@ -60,6 +60,50 @@ def invoke(command, directory):
     return result.stdout
 
 
+def verify_lighting_merge(cli, worker, directory):
+    source, _ = fixture(directory)
+    bsp = source.with_suffix(".bsp")
+    flags = ["-fast", "-threads", "2"]
+    invoke([cli, "compile", *flags, "-require-baked-lighting", source], directory)
+    baseline = directory / "baseline.bsp"
+    bsp.rename(baseline)
+    with source.open("a", encoding="utf-8") as out:
+        out.write('{\n"classname" "func_wall"\n' + box(40, 40, 0, 64, 64, 32) + "}\n")
+    invoke([cli, "compile", *flags, "-norad", "-previewfastvis", source], directory)
+    raw_unlit = bsp.read_bytes()
+    options = ["-norad", "-previewfastvis", "-lighting-baseline", baseline,
+               "-lighting-profile", "ab" * 32, "-lighting-ambient", "96,96,96"]
+
+    def unpack(data):
+        assert struct.unpack_from("<i", data)[0] == 30
+        entries = list(struct.iter_unpack("<ii", data[4:124]))
+        assert all(0 <= start <= start + size <= len(data) for start, size in entries)
+        end = (max(start + size for start, size in entries) + 3) & ~3
+        return [data[start:start+size] for start, size in entries], data[end:]
+
+    results = []
+    for tool in (cli, worker):
+        log = invoke([tool, "compile", *flags, *options, source], directory)
+        assert b"preview lighting:" in log
+        assert b"Building direct lighting" not in log
+        vanilla, bspx = unpack(bsp.read_bytes())
+        unlit, _ = unpack(raw_unlit)
+        assert all(a == b for i, (a, b) in enumerate(zip(vanilla, unlit)) if i not in (7, 8))
+        faces = struct.iter_unpack("<Hhihh4Bi", vanilla[7])
+        for face, old in zip(faces, struct.iter_unpack("<Hhihh4Bi", unlit[7]), strict=True):
+            assert face[:5] == old[:5]
+            assert face[-1] == -1 or 0 <= face[-1] < len(vanilla[8])
+        assert vanilla[8] and bspx[:8] == b"BSPX\x01\x00\x00\x00"
+        assert bspx[8:32].rstrip(b"\x00") == b"GF_LIGHTING_PREVIEW"
+        meta = bspx[40:]
+        assert meta[4:36] == hashlib.sha256(baseline.read_bytes()).digest()
+        assert meta[68:100] == hashlib.sha256(source.read_bytes()).digest()
+        reused, ambient, _ = struct.unpack_from("<III", meta, 100)
+        assert reused > 0 and ambient > 0
+        results.append((vanilla, meta[:115]))
+    assert results[0] == results[1]
+
+
 def verify_project_leak_diagnostics(executable, directory):
     source, project = fixture(directory)
     leaky = source.read_text(encoding="utf-8").replace(
@@ -344,6 +388,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hltools-lightmap-") as path:
         directory = Path(path) / "lightmap with spaces"
         directory.mkdir()
+        merge_directory = directory / "preview merge"
+        merge_directory.mkdir()
+        verify_lighting_merge(cli, worker, merge_directory)
         map_path, project = fixture(directory)
         for project_mode in [False, True]:
             for quality in [[], ["-fast"], ["-previewfastvis"], ["-extra"]]:

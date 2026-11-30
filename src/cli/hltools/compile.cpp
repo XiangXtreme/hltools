@@ -1,6 +1,9 @@
 #include "compile.h"
 
+#include <algorithm>
 #include <chrono>
+#include <charconv>
+#include <ctime>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -15,6 +18,7 @@
 #include "../../common/log.h"
 #include "../../common/threads.h"
 #include "format/bsp/file.h"
+#include "format/bsp/light_merge.h"
 #include "format/bsp/usage_chart.h"
 #include "format/map/document.h"
 #include "format/rad/texlights.h"
@@ -127,11 +131,71 @@ namespace tools
                 "  -noembedsource        disable source embedding, overriding -embedsource\n"
                 "  -nochart              skip the bsp usage chart\n"
                 "  -norad                write the BSP after VIS, without baked lighting\n"
+                "  -lighting-baseline <bsp> -lighting-profile <sha256> -lighting-ambient <r,g,b>\n"
+                "                        merge preview lighting into a sealed -norad BSP\n"
+                "  -require-baked-lighting  reject invalid lighting after RAD\n"
                 "  -open-preview         write an unlit editor BSP without world fill or VIS\n"
                 "  -threads <n>          worker threads             (default: all cores)\n"
                 "\n"
                 "common picks: -fast for iteration builds, -extra -gpu for\n"
                 "quality compiles, -wadtextures (csg) to keep textures in the wads.\n");
+        }
+
+        void merge_preview_lighting(format::map_data &map, const cli::args &args,
+                                    const std::vector<unsigned char> &source)
+        {
+            const auto start = std::chrono::steady_clock::now();
+            const std::string path = args.value("-lighting-baseline", "");
+            const std::string_view profile = args.value("-lighting-profile", "");
+            format::lighting_preview_info info;
+            if (path.empty() || profile.size() != info.profile.size() * 2)
+                err::fatal("preview lighting requires a baseline BSP and a SHA-256 profile");
+            for (std::size_t i = 0; i < info.profile.size(); ++i)
+            {
+                unsigned value;
+                const auto *first = profile.data() + i * 2;
+                const auto parsed = std::from_chars(first, first + 2, value, 16);
+                if (parsed.ec != std::errc{} || parsed.ptr != first + 2)
+                    err::fatal("invalid preview lighting profile SHA-256");
+                info.profile[i] = static_cast<byte>(value);
+            }
+            const std::string_view ambient = args.value("-lighting-ambient", "");
+            const char *channel = ambient.data();
+            const char *end = channel + ambient.size();
+            for (int i = 0; i < 3; ++i)
+            {
+                unsigned value;
+                const auto parsed = std::from_chars(channel, end, value);
+                if (parsed.ec != std::errc{} || value > 255
+                    || (i == 2 ? parsed.ptr != end : parsed.ptr == end || *parsed.ptr != ','))
+                    err::fatal("preview lighting requires three ambient channels in the range 0-255");
+                info.ambient[i] = static_cast<byte>(value);
+                channel = i == 2 ? end : parsed.ptr + 1;
+            }
+            format::map_data baseline;
+            std::string error;
+            if (!hashing::sha256_file(path, info.baseline) || !format::bsp_file::load(path, baseline))
+                err::fatal("could not read preview lighting baseline '%s'", path.c_str());
+            if (!map.lighting.empty())
+                err::fatal("preview lighting expected the post-VIS map before RAD");
+            // BSP initializes the face records to zero. RAD normally assigns
+            // light offsets and replaces those placeholder style slots.
+            for (auto &face : map.faces)
+            {
+                face.lightofs = -1;
+                std::fill(std::begin(face.styles), std::end(face.styles), byte{255});
+            }
+            if (!format::validate_baked_lighting(baseline, error)
+                || !format::merge_lighting(map, baseline, info.ambient, info.faces, error))
+                err::fatal("could not merge preview lighting: %s", error.c_str());
+            hashing::sha256 hash;
+            hash.update(source.data(), source.size());
+            info.snapshot = hash.finish();
+            info.unix_seconds = static_cast<std::uint64_t>(std::time(nullptr));
+            map.bspx.push_back(format::encode_lighting_preview(info));
+            const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
+            logging::console("preview lighting: reused %u, ambient %u, skipped %u (%.2f ms)\n",
+                             info.faces.reused, info.faces.ambient, info.faces.skipped, elapsed.count());
         }
     }
 
@@ -208,6 +272,11 @@ namespace tools
         }
         const bool open_preview = args.has("-open-preview");
         const bool bake_lighting = !open_preview && !args.has("-norad");
+        const bool merge_lighting = args.has("-lighting-baseline");
+        const bool require_baked = args.has("-require-baked-lighting");
+        if ((merge_lighting && (bake_lighting || open_preview))
+            || (require_baked && !bake_lighting))
+            err::fatal("incompatible compile lighting modes");
 
         std::string map_path = fs::with_extension(args.map_name(), ".map");
         std::string base = fs::strip_extension(map_path);
@@ -280,7 +349,7 @@ namespace tools
 
         auto start = std::chrono::steady_clock::now();
 
-        preview_cache cache(open_preview ? "" : args.value("-previewcache", ""), source_text, source,
+        preview_cache cache(open_preview || merge_lighting ? "" : args.value("-previewcache", ""), source_text, source,
                             csg_options, argc, argv);
         format::map_data map;
         if (cache.restore(map, base))
@@ -345,6 +414,8 @@ namespace tools
 
         if (!bake_lighting)
         {
+            if (merge_lighting)
+                merge_preview_lighting(map, args, source_bytes);
             if (embed_source)
                 attach_embedded_source(map, source_bytes, compile_parameters, {});
             if (!format::bsp_file::write(bsp_path, map))
@@ -374,6 +445,9 @@ namespace tools
 
         if (lit)
         {
+            std::string lighting_error;
+            if (require_baked && !format::validate_baked_lighting(map, lighting_error))
+                err::fatal("invalid RAD lighting: %s", lighting_error.c_str());
             if (!args.has("-nochart"))
                 format::print_usage_chart(map, false, alloc_block_pages);
             if (!format::bsp_file::write(bsp_path, map))

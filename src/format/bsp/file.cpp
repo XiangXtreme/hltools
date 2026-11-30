@@ -275,10 +275,19 @@ namespace format
             return false;
         }
 
+        const size_t record_sizes[] = {
+            1, sizeof(dplane_t), 1, sizeof(dvertex_t), 1, sizeof(dnode_t),
+            sizeof(texinfo_t), sizeof(dface_t), 1, sizeof(dclipnode_t), sizeof(dleaf_t),
+            sizeof(unsigned short), sizeof(dedge_t), sizeof(int), sizeof(dmodel_t),
+        };
+        static_assert(sizeof(record_sizes) / sizeof(record_sizes[0]) == header_lumps);
+        std::vector<std::pair<size_t, size_t>> occupied;
         for (int i = 0; i < header_lumps; i++)
         {
             const lump_t &lump = header.lumps[i];
             if (lump.fileofs < 0 || lump.filelen < 0
+                || (lump.filelen && (size_t)lump.fileofs < sizeof(dheader_t))
+                || (size_t)lump.filelen % record_sizes[i] != 0
                 || !valid_range((size_t)lump.fileofs, (size_t)lump.filelen,
                                 file.size()))
             {
@@ -286,7 +295,16 @@ namespace format
                               path.c_str(), i);
                 return false;
             }
+            if (lump.filelen)
+                occupied.emplace_back(lump.fileofs, (size_t)lump.fileofs + lump.filelen);
         }
+        std::sort(occupied.begin(), occupied.end());
+        for (size_t i = 1; i < occupied.size(); ++i)
+            if (occupied[i - 1].second > occupied[i].first)
+            {
+                logging::warn("bsp '%s' has overlapping lumps", path.c_str());
+                return false;
+            }
 
         read_lump(file, header, lump_models, out.models);
         read_lump(file, header, lump_planes, out.planes);

@@ -183,6 +183,7 @@ add_library(hltools_format STATIC
     src/format/bmp/file.cpp
     src/format/bsp/entity_lump.cpp
     src/format/bsp/face_extents.cpp
+    src/format/bsp/light_merge.cpp
     src/format/bsp/file.cpp
     src/format/bsp/hull_geometry.cpp
     src/format/bsp/lightmap_atlas.cpp
