@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 import sqlite3
@@ -52,9 +53,9 @@ def fixture(directory):
     return map_path, project
 
 
-def invoke(command, directory):
+def invoke(command, directory, *, env=None):
     result = subprocess.run(list(map(str, command)), cwd=directory, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, timeout=120)
+                            stderr=subprocess.STDOUT, timeout=120, env=env)
     if result.returncode:
         raise RuntimeError(result.stdout.decode(errors="replace"))
     return result.stdout
@@ -64,12 +65,13 @@ def verify_lighting_merge(cli, worker, directory):
     source, _ = fixture(directory)
     bsp = source.with_suffix(".bsp")
     flags = ["-fast", "-threads", "1"]
-    invoke([cli, "compile", *flags, "-require-baked-lighting", source], directory)
+    env = dict(os.environ, SOURCE_DATE_EPOCH="0")
+    invoke([cli, "compile", *flags, "-require-baked-lighting", source], directory, env=env)
     baseline = directory / "baseline.bsp"
     bsp.rename(baseline)
     with source.open("a", encoding="utf-8") as out:
         out.write('{\n"classname" "func_wall"\n' + box(40, 40, 0, 64, 64, 32) + "}\n")
-    invoke([cli, "compile", *flags, "-norad", "-previewfastvis", source], directory)
+    invoke([cli, "compile", *flags, "-norad", "-previewfastvis", source], directory, env=env)
     raw_unlit = bsp.read_bytes()
     options = ["-norad", "-previewfastvis", "-lighting-baseline", baseline,
                "-lighting-profile", "ab" * 32, "-lighting-ambient", "96,96,96"]
@@ -83,7 +85,7 @@ def verify_lighting_merge(cli, worker, directory):
 
     results = []
     for tool in (cli, worker):
-        log = invoke([tool, "compile", *flags, *options, source], directory)
+        log = invoke([tool, "compile", *flags, *options, source], directory, env=env)
         assert b"preview lighting:" in log
         assert b"Building direct lighting" not in log
         vanilla, bspx = unpack(bsp.read_bytes())
