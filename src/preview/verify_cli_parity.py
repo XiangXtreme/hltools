@@ -66,7 +66,10 @@ def verify_lighting_merge(cli, worker, directory):
     bsp = source.with_suffix(".bsp")
     flags = ["-fast", "-threads", "1"]
     env = dict(os.environ, SOURCE_DATE_EPOCH="0")
-    invoke([cli, "compile", *flags, "-require-baked-lighting", source], directory, env=env)
+    full_log = invoke([cli, "compile", *flags, "-require-baked-lighting", source], directory, env=env)
+    stage_pattern = rb"compile stages \(ms\): CSG ([\d.]+) BSP ([\d.]+) VIS ([\d.]+) RAD ([\d.]+)"
+    full_timing = re.search(stage_pattern, full_log)
+    assert full_timing and float(full_timing[4]) > 0
     baseline = directory / "baseline.bsp"
     bsp.rename(baseline)
     with source.open("a", encoding="utf-8") as out:
@@ -88,6 +91,8 @@ def verify_lighting_merge(cli, worker, directory):
         log = invoke([tool, "compile", *flags, *options, source], directory, env=env)
         assert b"preview lighting:" in log
         assert b"Building direct lighting" not in log
+        quick_timing = re.search(stage_pattern, log)
+        assert quick_timing and float(quick_timing[4]) == 0
         vanilla, bspx = unpack(bsp.read_bytes())
         unlit, _ = unpack(raw_unlit)
         differing_lumps = [i for i, (a, b) in enumerate(zip(vanilla, unlit))

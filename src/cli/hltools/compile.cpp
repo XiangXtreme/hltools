@@ -347,20 +347,32 @@ namespace tools
             rad_args, rad_arguments.argc(), rad_arguments.argv.data(), base);
         logging::flush_settings();
 
-        auto start = std::chrono::steady_clock::now();
+        using clock = std::chrono::steady_clock;
+        const auto start = clock::now();
+        const auto elapsed_ms = [](clock::time_point since) {
+            return std::chrono::duration<double, std::milli>(clock::now() - since).count();
+        };
+        double csg_ms = 0, bsp_ms = 0, vis_ms = 0, rad_ms = 0;
+        const auto report_stages = [&] {
+            logging::console("compile stages (ms): CSG %.2f BSP %.2f VIS %.2f RAD %.2f\n",
+                             csg_ms, bsp_ms, vis_ms, rad_ms);
+        };
 
         preview_cache cache(open_preview || merge_lighting ? "" : args.value("-previewcache", ""), source_text, source,
                             csg_options, argc, argv);
         format::map_data map;
         if (cache.restore(map, base))
         {
+            const auto stage_start = clock::now();
             csg_options.brush.only_entities = true;
             auto entities = csg::run_csg(std::move(source), csg_options);
             csg::replace_entities(entities, map, optimize_lights);
+            csg_ms = elapsed_ms(stage_start);
         }
         else
         {
             // ---- csg ----------------------------------------------------------
+            const auto csg_start = clock::now();
             csg::csg_result result = csg::run_csg(std::move(source), csg_options);
 
             // build the intermediates before build_bsp_data mutates the entities,
@@ -375,8 +387,10 @@ namespace tools
                 err::fatal("could not write '%s'", (base + ".wa_").c_str());
 
             map = csg::build_bsp_data(result, optimize_lights);
+            csg_ms = elapsed_ms(csg_start);
 
             // ---- bsp (csg handed over in memory) ------------------------------
+            const auto bsp_start = clock::now();
             bsp::bsp_input input;
             for (int hull = 0; hull < bsp::num_hulls; hull++)
             {
@@ -387,6 +401,7 @@ namespace tools
             input.planes = std::move(inter.planes);
             input.surface_clips = std::move(inter.surface_clips);
             bsp::run_bsp(map, base, bsp_options, std::move(input));
+            bsp_ms = elapsed_ms(bsp_start);
 
             if (logging::had_leak() || logging::had_error())
             {
@@ -407,7 +422,9 @@ namespace tools
             // runtime uses conservative visibility for the BSP.
             if (!open_preview)
             {
+                const auto vis_start = clock::now();
                 vis::run_vis(map, vis_options);
+                vis_ms = elapsed_ms(vis_start);
                 cache.save(map, base);
             }
         }
@@ -420,6 +437,7 @@ namespace tools
                 attach_embedded_source(map, source_bytes, compile_parameters, {});
             if (!format::bsp_file::write(bsp_path, map))
                 err::fatal("could not write bsp '%s'", bsp_path.c_str());
+            report_stages();
             const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
             logging::done(elapsed.count());
             logging::close();
@@ -432,8 +450,10 @@ namespace tools
         format::map_data unlit = map;
         int alloc_block_pages = -1;
         std::vector<format::texlight> used_texlights;
+        const auto rad_start = clock::now();
         bool lit = rad::run_rad(map, base, rad_options, &alloc_block_pages,
                                 &used_texlights);
+        rad_ms = elapsed_ms(rad_start);
         std::remove((base + ".wa_").c_str());
 
         if (embed_source)
@@ -458,7 +478,8 @@ namespace tools
             err::fatal("could not write bsp '%s'", bsp_path.c_str());
         }
 
-        auto end = std::chrono::steady_clock::now();
+        report_stages();
+        auto end = clock::now();
         std::chrono::duration<double> elapsed = end - start;
         logging::done(elapsed.count());
         logging::close();
