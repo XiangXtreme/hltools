@@ -3,6 +3,9 @@
 #include "common/binary.h"
 #include "format/bsp/light_merge.h"
 
+#include <algorithm>
+#include <utility>
+
 namespace
 {
     format::map_data fixture()
@@ -21,6 +24,18 @@ namespace
         textures.i32(8);
         map.textures.resize(8 + sizeof(format::miptex_t));
         map.textures[8] = 'a';
+        return map;
+    }
+
+    format::map_data split_fixture()
+    {
+        auto map = fixture();
+        map.models[0].numfaces = 2;
+        map.edges.push_back({{2, 0}});
+        map.surfedges = {0, 1, 4, -4, 2, 3};
+        map.faces[0].numedges = 3;
+        map.faces.push_back(map.faces[0]);
+        map.faces[1].firstedge = 3;
         return map;
     }
 
@@ -79,6 +94,46 @@ suite("unit.format.bsp_light_merge")
         changed = baseline;
         changed.textures[8] = 'b';
         check(changed);
+    }
+
+    test("face reordering preserves each face's own baked samples")
+    {
+        auto current = split_fixture();
+        auto baseline = current;
+        bake(baseline);
+        baseline.faces[0].styles[1] = 255;
+        baseline.faces[1].styles[0] = 0;
+        baseline.faces[1].lightofs = 12;
+        std::swap(current.faces[0], current.faces[1]);
+        std::string error;
+        format::light_merge_report report;
+        require(format::merge_lighting(current, baseline, {80, 81, 82}, report, error));
+        expect(report.reused == 2);
+        expect(report.ambient == 0);
+        auto expected = baseline.lighting;
+        std::rotate(expected.begin(), expected.begin() + 12, expected.end());
+        expect(current.lighting == expected);
+    }
+
+    test("split and merged polygons receive ambient samples")
+    {
+        auto merged = fixture();
+        auto split = split_fixture();
+        auto merged_baseline = merged;
+        auto split_baseline = split;
+        bake(merged_baseline);
+        bake(split_baseline);
+        split_baseline.faces[0].styles[1] = 255;
+        split_baseline.faces[1].styles[0] = 0;
+        split_baseline.faces[1].lightofs = 12;
+        std::string error;
+        format::light_merge_report report;
+        require(format::merge_lighting(split, merged_baseline, {80, 80, 80}, report, error));
+        expect(report.reused == 0);
+        expect(report.ambient == 2);
+        require(format::merge_lighting(merged, split_baseline, {80, 80, 80}, report, error));
+        expect(report.reused == 0);
+        expect(report.ambient == 1);
     }
 
     test("duplicates on either side cannot reuse and special faces remain unlit")
