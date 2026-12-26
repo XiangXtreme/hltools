@@ -17,7 +17,8 @@ enum class clip_type
     simple,
     precise,
     legacy,
-    legacytrim
+    legacytrim,
+    legacytrim_exp
 };
 
 struct stage_timings

@@ -12,7 +12,7 @@ csg::clip_type clip_type_arg(const cli::args &args)
     csg::clip_type clip = csg::clip_type::simple;
     const char *value = args.value("-cliptype", nullptr);
     if (value && !csg::parse_clip_type(value, clip))
-        err::fatal("-cliptype must be smallest, normalized, simple, precise, legacy, or legacytrim");
+        err::fatal("-cliptype must be smallest, normalized, simple, precise, legacy, legacytrim, or legacytrim_exp");
     return clip;
 }
 } // namespace

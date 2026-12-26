@@ -145,6 +145,7 @@ namespace csg
                 return shifted;
             }
             if (options.clip == clip_type::legacy || options.clip == clip_type::legacytrim
+                || options.clip == clip_type::legacytrim_exp
                 || options.clip == clip_type::normalized)
             {
                 for (int i = 0; i < 3; i++)
@@ -1564,7 +1565,8 @@ namespace csg
                 if (member.contents == content::origin || member.contents == content::bounding_box)
                     continue;
                 if (member.contents != content::solid || member.noclip || member.cliphull != 0
-                    || member.local_clip != (int)clip_type::legacytrim)
+                    || (member.local_clip != (int)clip_type::legacytrim
+                        && member.local_clip != (int)clip_type::legacytrim_exp))
                 {
                     return false;
                 }
@@ -1595,7 +1597,9 @@ namespace csg
         out.chop_up = brush.chop_up;
         out.clipnode_detail_level = brush.clipnode_detail_level;
         out.coplanar_priority = brush.coplanar_priority;
-        out.surface_legacytrim = options.clip == clip_type::legacytrim;
+        out.surface_legacytrim = options.clip == clip_type::legacytrim
+            || options.clip == clip_type::legacytrim_exp;
+        out.surface_legacytrim_exp = options.clip == clip_type::legacytrim_exp;
 
         if (out.contents == content::origin || out.contents == content::bounding_box)
         {

@@ -17,7 +17,7 @@ result compile(std::string map_text, clip_type clip, const csg::studio_model_loa
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
     detail::take_warnings();
-    if (clip < clip_type::smallest || clip > clip_type::legacytrim)
+    if (clip < clip_type::smallest || clip > clip_type::legacytrim_exp)
         err::fatal("invalid collision cliptype");
 
     auto phase_start = std::chrono::steady_clock::now();

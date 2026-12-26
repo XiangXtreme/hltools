@@ -38,7 +38,7 @@ namespace tools
                 "\n"
                 "geometry\n"
                 "  -cliptype <type>      smallest | normalized | simple | precise | legacy\n"
-                "                       legacytrim (continuous exterior surface hulls)\n"
+                "                       legacytrim | legacytrim_exp (sweep hull fast path)\n"
                 "                                                       (default: simple)\n"
                 "                        func_detail/func_wall may override with zhlt_cliptype\n"
                 "  -noclip               don't create the clipping hulls\n"

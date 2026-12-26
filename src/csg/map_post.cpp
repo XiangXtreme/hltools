@@ -368,7 +368,7 @@ namespace csg
             clip_type local = clip_type::inherit;
             const char *value = entity.value("zhlt_cliptype");
             if (!*value || !parse_clip_type(value, local)
-                || local != clip_type::legacytrim)
+                || (local != clip_type::legacytrim && local != clip_type::legacytrim_exp))
                 return false;
 
             copy_surface_detail_to_worldspawn(map, entity_num);

@@ -796,7 +796,8 @@ namespace csg
                                               const brush_build_options &options)
     {
         intermediate_data data;
-        bool wants_surface_clips = options.clip == clip_type::legacytrim;
+        bool wants_surface_clips = options.clip == clip_type::legacytrim
+            || options.clip == clip_type::legacytrim_exp;
         if (!wants_surface_clips)
         {
             for (const auto &entity : result.entities)

@@ -2198,6 +2198,1258 @@ namespace csg
             return planes;
         }
 
+        // -----------------------------------------------------------------
+        // General Ordered Continuous Sweep / Manifold Hull (Zero-Bevel Fast Path)
+        // Detects watertight closed oriented 2-manifold components that decompose
+        // cleanly into swept convex cross-section rings ring[0..N] (3 <= K <= 32),
+        // and builds a balanced station BSP tree with shared interior slice planes,
+        // Legacy n^2*half slope offsets, and exact e x axis Minkowski cone caps on
+        // sharp convex longitudinal edges. Falls back seamlessly to the general
+        // boundary-composition path for any non-sweep or concave geometry.
+        // -----------------------------------------------------------------
+
+        struct sweep_tri
+        {
+            int v[3];
+            math::vec3v normal;
+            vec_t area = 0;
+        };
+
+        struct sweep_strip_pair
+        {
+            int t[2];
+        };
+
+        struct sweep_component
+        {
+            int k = 0;
+            std::vector<math::vec3v> verts;
+            std::vector<sweep_tri> tris;
+            std::vector<std::vector<int>> rings;                 // [N+1][K]
+            std::vector<std::vector<sweep_strip_pair>> strips;   // [N][K]
+            math::vec3v start_normal{};
+            math::vec3v end_normal{};
+            std::vector<math::vec3v> station_normals;            // [N+1] (0 and N unused)
+            math::bounding_box raw_bounds;
+        };
+
+        inline math::vec3v sweep_snap_f32_normal(const math::vec3v &raw)
+        {
+            math::vec3v n = raw;
+            if (math::normalize(n) <= (vec_t)1e-12) return math::vec3v{};
+            int axis = 0;
+            vec_t best = std::fabs(n.x);
+            if (std::fabs(n.y) > best) { best = std::fabs(n.y); axis = 1; }
+            if (std::fabs(n.z) > best) { best = std::fabs(n.z); axis = 2; }
+            vec_t max_off = 0;
+            for (int a = 0; a < 3; a++)
+                if (a != axis) max_off = std::max(max_off, (vec_t)std::fabs(n[a]));
+            if (max_off < (vec_t)1e-4)
+            {
+                const vec_t sgn = n[axis] >= 0 ? (vec_t)1 : (vec_t)-1;
+                n = math::vec3v{0, 0, 0};
+                n[axis] = sgn;
+            }
+            n.x = (vec_t)(float)n.x;
+            n.y = (vec_t)(float)n.y;
+            n.z = (vec_t)(float)n.z;
+            return n;
+        }
+
+        inline vec_t sweep_legacy_offset(const math::vec3v &n, const math::vec3v &half)
+        {
+            return n.x * n.x * half.x + n.y * n.y * half.y + n.z * n.z * half.z;
+        }
+
+        inline vec_t sweep_minkowski_offset(const math::vec3v &n, const math::vec3v &half)
+        {
+            return (vec_t)(std::fabs(n.x) * half.x + std::fabs(n.y) * half.y + std::fabs(n.z) * half.z);
+        }
+
+        bool extract_sweep_component(
+            const std::vector<math::vec3v> &all_verts,
+            const std::vector<sweep_tri> &comp_tris,
+            sweep_component &out,
+            const char *&fail_reason)
+        {
+            const int num_tris = (int)comp_tris.size();
+            if (num_tris < 4) { fail_reason = "num_tris<4"; return false; }
+
+            // Build directed half-edge -> local tri index map and check closed manifold
+            using edge_key = std::pair<int, int>;
+            std::map<edge_key, int> he_to_tri;
+            for (int t = 0; t < num_tris; t++)
+            {
+                for (int i = 0; i < 3; i++)
+                {
+                    const int u = comp_tris[(size_t)t].v[i];
+                    const int v = comp_tris[(size_t)t].v[(i + 1) % 3];
+                    if (u == v) { fail_reason = "deg_edge"; return false; }
+                    if (!he_to_tri.emplace(edge_key{u, v}, t).second) { fail_reason = "dup_he"; return false; }
+                }
+            }
+            for (const auto &[ek, t] : he_to_tri)
+            {
+                (void)t;
+                if (he_to_tri.find(edge_key{ek.second, ek.first}) == he_to_tri.end())
+                { fail_reason = "open_he"; return false; }
+            }
+
+            // Group coplanar connected triangles into planar faces
+            std::vector<int> tri_face((size_t)num_tris, -1);
+            struct planar_face
+            {
+                std::vector<int> tris;
+                math::vec3v normal{};
+                vec_t dist = 0;
+                vec_t area = 0;
+                std::vector<int> cap_ring; // twin-oriented cycle bordering unvisited region
+            };
+            std::vector<planar_face> faces;
+            for (int seed = 0; seed < num_tris; seed++)
+            {
+                if (tri_face[(size_t)seed] >= 0) continue;
+                const int fid = (int)faces.size();
+                planar_face f;
+                f.normal = comp_tris[(size_t)seed].normal;
+                const math::vec3v &p0 = all_verts[(size_t)comp_tris[(size_t)seed].v[0]];
+                f.dist = math::dot(f.normal, p0);
+                std::vector<int> queue = {seed};
+                tri_face[(size_t)seed] = fid;
+                for (size_t q = 0; q < queue.size(); q++)
+                {
+                    const int t = queue[q];
+                    f.tris.push_back(t);
+                    f.area += comp_tris[(size_t)t].area;
+                    for (int i = 0; i < 3; i++)
+                    {
+                        const int u = comp_tris[(size_t)t].v[i];
+                        const int v = comp_tris[(size_t)t].v[(i + 1) % 3];
+                        const int nt = he_to_tri.at(edge_key{v, u});
+                        if (tri_face[(size_t)nt] >= 0) continue;
+                        if (math::dot(comp_tris[(size_t)nt].normal, f.normal) <= (vec_t)(1.0 - 1e-4))
+                            continue;
+                        bool coplanar = true;
+                        for (int k = 0; k < 3; k++)
+                        {
+                            const vec_t d = math::dot(f.normal, all_verts[(size_t)comp_tris[(size_t)nt].v[k]]) - f.dist;
+                            if (std::fabs(d) > (vec_t)1e-2) { coplanar = false; break; }
+                        }
+                        if (!coplanar) continue;
+                        tri_face[(size_t)nt] = fid;
+                        queue.push_back(nt);
+                    }
+                }
+                faces.push_back(std::move(f));
+            }
+
+            // Find candidate cap faces whose boundary is a single simple cycle (3 <= K <= 32)
+            std::vector<int> candidates;
+            for (int fid = 0; fid < (int)faces.size(); fid++)
+            {
+                planar_face &f = faces[(size_t)fid];
+                std::map<int, int> out_deg, in_deg, next_map;
+                int edge_count = 0;
+                bool simple = true;
+                for (int t : f.tris)
+                {
+                    for (int i = 0; i < 3; i++)
+                    {
+                        const int u = comp_tris[(size_t)t].v[i];
+                        const int v = comp_tris[(size_t)t].v[(i + 1) % 3];
+                        const int nt = he_to_tri.at(edge_key{v, u});
+                        if (tri_face[(size_t)nt] == fid) continue;
+                        // Twin half-edge (v -> u) borders the unvisited exterior strip
+                        if (++out_deg[v] > 1 || ++in_deg[u] > 1) { simple = false; break; }
+                        next_map[v] = u;
+                        edge_count++;
+                    }
+                    if (!simple) break;
+                }
+                if (!simple || edge_count < 3 || edge_count > 32) continue;
+                std::vector<int> ring;
+                ring.reserve((size_t)edge_count);
+                const int start_v = next_map.begin()->first;
+                int cur_v = start_v;
+                for (int step = 0; step < edge_count; step++)
+                {
+                    ring.push_back(cur_v);
+                    auto it = next_map.find(cur_v);
+                    if (it == next_map.end()) { simple = false; break; }
+                    cur_v = it->second;
+                }
+                if (!simple || cur_v != start_v || (int)ring.size() != edge_count) continue;
+                f.cap_ring = std::move(ring);
+                candidates.push_back(fid);
+            }
+            if (candidates.empty()) { fail_reason = "no_cap_candidates"; return false; }
+
+            std::sort(candidates.begin(), candidates.end(), [&](int a, int b) {
+                const auto &fa = faces[(size_t)a];
+                const auto &fb = faces[(size_t)b];
+                if (fa.cap_ring.size() != fb.cap_ring.size())
+                    return fa.cap_ring.size() < fb.cap_ring.size();
+                return fa.area < fb.area;
+            });
+
+            // Build vertex -> incident local tris adjacency for ring BFS
+            std::map<int, std::vector<int>> vert_tris;
+            for (int t = 0; t < num_tris; t++)
+                for (int i = 0; i < 3; i++)
+                    vert_tris[comp_tris[(size_t)t].v[i]].push_back(t);
+
+            auto try_candidate = [&](int start_fid) -> bool {
+                const planar_face &start_face = faces[(size_t)start_fid];
+                const int K = (int)start_face.cap_ring.size();
+                std::vector<uint8_t> tri_vis((size_t)num_tris, 0);
+                std::set<int> vert_vis;
+                int vis_count = 0;
+                for (int t : start_face.tris)
+                {
+                    tri_vis[(size_t)t] = 1;
+                    vis_count++;
+                    for (int i = 0; i < 3; i++) vert_vis.insert(comp_tris[(size_t)t].v[i]);
+                }
+
+                std::vector<std::vector<int>> rings;
+                std::vector<std::vector<sweep_strip_pair>> strips;
+                rings.push_back(start_face.cap_ring);
+                std::vector<int> cur = start_face.cap_ring;
+                math::vec3v end_normal{};
+                bool closed = false;
+
+                for (int iter = 0; iter <= num_tris; iter++)
+                {
+                    std::set<int> cur_set(cur.begin(), cur.end());
+                    std::set<int> strip_set;
+                    std::set<int> next_set;
+                    for (int u : cur)
+                    {
+                        for (int t : vert_tris[u])
+                            if (!tri_vis[(size_t)t]) strip_set.insert(t);
+                    }
+                    if (strip_set.empty()) return false;
+                    for (int t : strip_set)
+                        for (int i = 0; i < 3; i++)
+                            if (!cur_set.count(comp_tris[(size_t)t].v[i]))
+                                next_set.insert(comp_tris[(size_t)t].v[i]);
+
+                    if (next_set.empty())
+                    {
+                        // Must be a single planar closing end cap consuming all remaining tris
+                        if (vis_count + (int)strip_set.size() != num_tris) return false;
+                        // Verify all remaining unvisited tris are coplanar (even if fanned with interior verts, next_set empty ensures no interior verts)
+                        const int first_t = *strip_set.begin();
+                        end_normal = comp_tris[(size_t)first_t].normal;
+                        const vec_t end_dist = math::dot(end_normal, all_verts[(size_t)comp_tris[(size_t)first_t].v[0]]);
+                        for (int t : strip_set)
+                        {
+                            if (math::dot(comp_tris[(size_t)t].normal, end_normal) <= (vec_t)(1.0 - 1e-4))
+                                return false;
+                            for (int i = 0; i < 3; i++)
+                                if (std::fabs(math::dot(end_normal, all_verts[(size_t)comp_tris[(size_t)t].v[i]]) - end_dist) > (vec_t)1e-2)
+                                    return false;
+                        }
+                        closed = true;
+                        break;
+                    }
+
+                    if ((int)next_set.size() != K) return false;
+                    for (int v : next_set)
+                        if (vert_vis.count(v)) return false;
+                    if ((int)strip_set.size() != 2 * K) return false;
+
+                    std::vector<int> strip_list(strip_set.begin(), strip_set.end());
+                    std::map<int, int> next_out, next_in, next_succ;
+                    int base_down = 0, base_up = 0;
+                    for (int t : strip_list)
+                    {
+                        int in_cur = 0;
+                        for (int i = 0; i < 3; i++)
+                            if (cur_set.count(comp_tris[(size_t)t].v[i])) in_cur++;
+                        if (in_cur == 2) base_down++;
+                        else if (in_cur == 1)
+                        {
+                            base_up++;
+                            bool found_edge = false;
+                            for (int i = 0; i < 3; i++)
+                            {
+                                const int a = comp_tris[(size_t)t].v[i];
+                                const int b = comp_tris[(size_t)t].v[(i + 1) % 3];
+                                if (next_set.count(a) && next_set.count(b))
+                                {
+                                    // U triangle runs (next[k+1] -> next[k]), so forward cycle is b -> a
+                                    if (++next_out[b] > 1 || ++next_in[a] > 1) return false;
+                                    next_succ[b] = a;
+                                    found_edge = true;
+                                    break;
+                                }
+                            }
+                            if (!found_edge) return false;
+                        }
+                        else return false;
+                    }
+                    if (base_down != K || base_up != K || (int)next_succ.size() != K) return false;
+
+                    std::vector<int> next_raw;
+                    next_raw.reserve((size_t)K);
+                    const int ns = next_succ.begin()->first;
+                    int nv = ns;
+                    for (int i = 0; i < K; i++)
+                    {
+                        next_raw.push_back(nv);
+                        auto it = next_succ.find(nv);
+                        if (it == next_succ.end()) return false;
+                        nv = it->second;
+                    }
+                    if (nv != ns || (int)next_raw.size() != K) return false;
+
+                    // Align cyclic shift of next_raw so every strip quad contains exactly 2 tris
+                    bool matched = false;
+                    std::vector<int> next_aligned;
+                    std::vector<sweep_strip_pair> pair_list((size_t)K);
+                    for (int shift = 0; shift < K; shift++)
+                    {
+                        std::vector<int> cand((size_t)K);
+                        for (int k = 0; k < K; k++) cand[(size_t)k] = next_raw[(size_t)((k + shift) % K)];
+                        std::vector<std::vector<int>> buckets((size_t)K);
+                        bool ok = true;
+                        for (int t : strip_list)
+                        {
+                            int slot = -1;
+                            for (int k = 0; k < K; k++)
+                            {
+                                const int a = cur[(size_t)k];
+                                const int b = cur[(size_t)((k + 1) % K)];
+                                const int c = cand[(size_t)((k + 1) % K)];
+                                const int d = cand[(size_t)k];
+                                bool inside = true;
+                                for (int i = 0; i < 3; i++)
+                                {
+                                    const int w = comp_tris[(size_t)t].v[i];
+                                    if (w != a && w != b && w != c && w != d) { inside = false; break; }
+                                }
+                                if (inside)
+                                {
+                                    if (slot >= 0) { ok = false; break; }
+                                    slot = k;
+                                }
+                            }
+                            if (!ok || slot < 0) { ok = false; break; }
+                            buckets[(size_t)slot].push_back(t);
+                        }
+                        if (!ok) continue;
+                        for (int k = 0; k < K; k++)
+                            if (buckets[(size_t)k].size() != 2) { ok = false; break; }
+                        if (!ok) continue;
+                        for (int k = 0; k < K; k++)
+                            pair_list[(size_t)k] = {buckets[(size_t)k][0], buckets[(size_t)k][1]};
+                        next_aligned = std::move(cand);
+                        matched = true;
+                        break;
+                    }
+                    if (!matched) return false;
+
+                    for (int t : strip_list) { tri_vis[(size_t)t] = 1; vis_count++; }
+                    for (int v : next_aligned) vert_vis.insert(v);
+                    rings.push_back(next_aligned);
+                    strips.push_back(std::move(pair_list));
+                    cur = std::move(next_aligned);
+                }
+                if (!closed || strips.empty()) return false;
+
+                // Verify station slice planes and cross-section convexity
+                const int N = (int)strips.size();
+                auto centroid = [&](const std::vector<int> &r) {
+                    math::vec3v sum{};
+                    for (int v : r) sum += all_verts[(size_t)v];
+                    return sum * ((vec_t)1 / (vec_t)r.size());
+                };
+                std::vector<math::vec3v> centers((size_t)(N + 1));
+                for (int s = 0; s <= N; s++) centers[(size_t)s] = centroid(rings[(size_t)s]);
+
+                std::vector<math::vec3v> st_normals((size_t)(N + 1));
+                for (int s = 1; s < N; s++)
+                {
+                    math::vec3v t_prev = centers[(size_t)s] - centers[(size_t)(s - 1)];
+                    math::vec3v t_next = centers[(size_t)(s + 1)] - centers[(size_t)s];
+                    if (math::normalize(t_prev) <= (vec_t)1e-6 || math::normalize(t_next) <= (vec_t)1e-6)
+                        return false;
+                    math::vec3v t_bis = t_prev + t_next;
+                    if (math::normalize(t_bis) <= (vec_t)1e-6) return false;
+
+                    // Prefer exact station plane normal (Newell's method) when ring[s] is planar
+                    math::vec3v newell{};
+                    const auto &r = rings[(size_t)s];
+                    for (int k = 0; k < K; k++)
+                    {
+                        const math::vec3v &p = all_verts[(size_t)r[(size_t)k]];
+                        const math::vec3v &q = all_verts[(size_t)r[(size_t)((k + 1) % K)]];
+                        newell.x += (p.y - q.y) * (p.z + q.z);
+                        newell.y += (p.z - q.z) * (p.x + q.x);
+                        newell.z += (p.x - q.x) * (p.y + q.y);
+                    }
+                    math::vec3v chosen = t_bis;
+                    if (math::normalize(newell) > (vec_t)1e-6)
+                    {
+                        if (math::dot(newell, t_bis) < 0) newell = -newell;
+                        bool planar = true;
+                        const vec_t d0 = math::dot(newell, centers[(size_t)s]);
+                        for (int v : r)
+                            if (std::fabs(math::dot(newell, all_verts[(size_t)v]) - d0) > (vec_t)0.1)
+                            { planar = false; break; }
+                        if (planar) chosen = newell;
+                    }
+                    chosen = sweep_snap_f32_normal(chosen);
+                    if (math::length(chosen) <= (vec_t)0.5) return false;
+
+                    const vec_t d = math::dot(chosen, centers[(size_t)s]);
+                    for (int v : rings[(size_t)(s - 1)])
+                        if (math::dot(chosen, all_verts[(size_t)v]) - d >= (vec_t)-1e-2) return false;
+                    for (int v : rings[(size_t)(s + 1)])
+                        if (math::dot(chosen, all_verts[(size_t)v]) - d <= (vec_t)1e-2) return false;
+                    st_normals[(size_t)s] = chosen;
+                }
+
+                // Check cap normals separate ring[1] and ring[N-1]
+                const math::vec3v n_start = sweep_snap_f32_normal(start_face.normal);
+                const math::vec3v n_end = sweep_snap_f32_normal(end_normal);
+                if (math::length(n_start) <= (vec_t)0.5 || math::length(n_end) <= (vec_t)0.5) return false;
+                {
+                    vec_t max_d0 = -std::numeric_limits<vec_t>::max();
+                    for (int v : rings[0]) max_d0 = std::max(max_d0, math::dot(n_start, all_verts[(size_t)v]));
+                    for (int v : rings[1])
+                        if (math::dot(n_start, all_verts[(size_t)v]) - max_d0 >= (vec_t)-1e-2) return false;
+
+                    vec_t max_dN = -std::numeric_limits<vec_t>::max();
+                    for (int v : rings[(size_t)N]) max_dN = std::max(max_dN, math::dot(n_end, all_verts[(size_t)v]));
+                    for (int v : rings[(size_t)(N - 1)])
+                        if (math::dot(n_end, all_verts[(size_t)v]) - max_dN >= (vec_t)-1e-2) return false;
+                }
+
+                // Check every cross-section ring is strictly convex (so leaf half-space intersection is exact)
+                for (int s = 0; s <= N; s++)
+                {
+                    const auto &r = rings[(size_t)s];
+                    math::vec3v t_dir{};
+                    if (s == 0) t_dir = -n_start;
+                    else if (s == N) t_dir = n_end;
+                    else t_dir = st_normals[(size_t)s];
+                    for (int k = 0; k < K; k++)
+                    {
+                        const math::vec3v &p = all_verts[(size_t)r[(size_t)k]];
+                        const math::vec3v &q = all_verts[(size_t)r[(size_t)((k + 1) % K)]];
+                        math::vec3v out_n;
+                        math::cross(q - p, t_dir, out_n);
+                        if (math::normalize(out_n) <= (vec_t)1e-6) return false;
+                        for (int j = 0; j < K; j++)
+                        {
+                            if (j == k || j == (k + 1) % K) continue;
+                            if (math::dot(out_n, all_verts[(size_t)r[(size_t)j]] - p) > (vec_t)0.1)
+                                return false;
+                        }
+                    }
+                }
+
+                out.k = K;
+                out.verts = all_verts;
+                out.tris = comp_tris;
+                out.rings = std::move(rings);
+                out.strips = std::move(strips);
+                out.start_normal = n_start;
+                out.end_normal = n_end;
+                out.station_normals = std::move(st_normals);
+                out.raw_bounds = math::bounding_box{};
+                for (const auto &r : out.rings)
+                    for (int v : r) out.raw_bounds.add(all_verts[(size_t)v]);
+                return true;
+            };
+
+            for (int fid : candidates)
+                if (try_candidate(fid)) return true;
+            fail_reason = "no_candidate_succeeded";
+            return false;
+        }
+
+        bool try_prepare_ordered_sweep(
+            const std::vector<triangle> &triangles,
+            std::vector<sweep_component> &components)
+        {
+            components.clear();
+            if (triangles.empty()) return false;
+
+            // 1. Spatial-hash vertex weld (eps = 1e-2) to merge rounded/CSG float noise
+            constexpr vec_t weld_eps = (vec_t)0.25;
+            const vec_t inv_eps = (vec_t)1 / weld_eps;
+            using cell_key = std::tuple<int64_t, int64_t, int64_t>;
+            std::map<cell_key, std::vector<int>> grid;
+            std::vector<math::vec3v> sum_pos;
+            std::vector<int> counts;
+
+            auto weld_vert = [&](const math::vec3v &p) -> int {
+                const int64_t cx = (int64_t)std::llround(std::floor(p.x * inv_eps));
+                const int64_t cy = (int64_t)std::llround(std::floor(p.y * inv_eps));
+                const int64_t cz = (int64_t)std::llround(std::floor(p.z * inv_eps));
+                for (int64_t dx = -1; dx <= 1; dx++)
+                    for (int64_t dy = -1; dy <= 1; dy++)
+                        for (int64_t dz = -1; dz <= 1; dz++)
+                        {
+                            auto it = grid.find(cell_key{cx + dx, cy + dy, cz + dz});
+                            if (it == grid.end()) continue;
+                            for (int id : it->second)
+                            {
+                                const math::vec3v avg = sum_pos[(size_t)id] * ((vec_t)1 / (vec_t)counts[(size_t)id]);
+                                if (std::fabs(p.x - avg.x) <= weld_eps
+                                    && std::fabs(p.y - avg.y) <= weld_eps
+                                    && std::fabs(p.z - avg.z) <= weld_eps)
+                                {
+                                    sum_pos[(size_t)id] += p;
+                                    counts[(size_t)id]++;
+                                    return id;
+                                }
+                            }
+                        }
+                const int id = (int)sum_pos.size();
+                sum_pos.push_back(p);
+                counts.push_back(1);
+                grid[cell_key{cx, cy, cz}].push_back(id);
+                return id;
+            };
+
+            std::vector<sweep_tri> tris;
+            tris.reserve(triangles.size());
+            for (const auto &tri : triangles)
+            {
+                const int a = weld_vert(tri.points[0]);
+                const int b = weld_vert(tri.points[1]);
+                const int c = weld_vert(tri.points[2]);
+                if (a == b || b == c || c == a) continue;
+                tris.push_back({{a, b, c}, {}, 0});
+            }
+            if (tris.size() < 4)
+            {
+                logging::file("legacytrim: sweep skipped (clean tris < 4)\n");
+                return false;
+            }
+
+            std::vector<math::vec3v> verts(sum_pos.size());
+            for (size_t i = 0; i < sum_pos.size(); i++)
+                verts[i] = sum_pos[i] * ((vec_t)1 / (vec_t)counts[i]);
+
+            std::vector<sweep_tri> clean_tris;
+            clean_tris.reserve(tris.size());
+            for (auto &t : tris)
+            {
+                math::vec3v cr;
+                math::cross(verts[(size_t)t.v[1]] - verts[(size_t)t.v[0]],
+                            verts[(size_t)t.v[2]] - verts[(size_t)t.v[0]], cr);
+                const vec_t len = math::length(cr);
+                if (len <= (vec_t)1e-6) continue;
+                t.normal = cr * ((vec_t)1 / len);
+                t.area = len * (vec_t)0.5;
+                clean_tris.push_back(t);
+            }
+            if (clean_tris.size() < 4)
+            {
+                logging::file("legacytrim: sweep skipped (area tris < 4)\n");
+                return false;
+            }
+
+            // 2. Verify global closed oriented 2-manifold and split into connected components
+            using edge_key = std::pair<int, int>;
+            std::map<edge_key, int> he_to_tri;
+            int dup_he = 0;
+            for (int t = 0; t < (int)clean_tris.size(); t++)
+                for (int i = 0; i < 3; i++)
+                {
+                    const int u = clean_tris[(size_t)t].v[i];
+                    const int v = clean_tris[(size_t)t].v[(i + 1) % 3];
+                    if (!he_to_tri.emplace(edge_key{u, v}, t).second) dup_he++;
+                }
+            if (dup_he > 0)
+            {
+                logging::file("legacytrim: sweep skipped (dup half-edges=%d, tris=%zu, verts=%zu)\n",
+                              dup_he, clean_tris.size(), verts.size());
+                return false;
+            }
+            int open_he = 0;
+            for (const auto &[ek, t] : he_to_tri)
+            {
+                (void)t;
+                if (he_to_tri.find(edge_key{ek.second, ek.first}) == he_to_tri.end())
+                    open_he++;
+            }
+            if (open_he > 0)
+            {
+                logging::file("legacytrim: sweep skipped (open half-edges=%d, tris=%zu, verts=%zu)\n",
+                              open_he, clean_tris.size(), verts.size());
+                return false;
+            }
+
+            std::vector<uint8_t> visited(clean_tris.size(), 0);
+            for (int seed = 0; seed < (int)clean_tris.size(); seed++)
+            {
+                if (visited[(size_t)seed]) continue;
+                std::vector<sweep_tri> comp_tris;
+                std::vector<int> queue = {seed};
+                visited[(size_t)seed] = 1;
+                for (size_t q = 0; q < queue.size(); q++)
+                {
+                    const int t = queue[q];
+                    comp_tris.push_back(clean_tris[(size_t)t]);
+                    for (int i = 0; i < 3; i++)
+                    {
+                        const int u = clean_tris[(size_t)t].v[i];
+                        const int v = clean_tris[(size_t)t].v[(i + 1) % 3];
+                        const int nt = he_to_tri.at(edge_key{v, u});
+                        if (!visited[(size_t)nt])
+                        {
+                            visited[(size_t)nt] = 1;
+                            queue.push_back(nt);
+                        }
+                    }
+                }
+                sweep_component comp;
+                const char *fail_reason = "unknown";
+                if (!extract_sweep_component(verts, comp_tris, comp, fail_reason))
+                {
+                    logging::file("legacytrim: sweep skipped (comp=%zu tris=%zu reason=%s)\n",
+                                  components.size(), comp_tris.size(), fail_reason);
+                    components.clear();
+                    return false;
+                }
+                components.push_back(std::move(comp));
+            }
+            return !components.empty();
+        }
+
+        bool try_prepare_ordered_sweep_from_brushes(
+            const std::vector<const built_brush *> &brushes,
+            const csg_result &result,
+            std::vector<sweep_component> &components)
+        {
+            components.clear();
+            if (brushes.empty()) return false;
+
+            constexpr vec_t weld_eps = (vec_t)0.25;
+            const vec_t inv_eps = (vec_t)1 / weld_eps;
+            using cell_key = std::tuple<int64_t, int64_t, int64_t>;
+            std::map<cell_key, std::vector<int>> grid;
+            std::vector<math::vec3v> sum_pos;
+            std::vector<int> counts;
+
+            auto weld_vert = [&](const math::vec3v &p) -> int {
+                const int64_t cx = (int64_t)std::llround(std::floor(p.x * inv_eps));
+                const int64_t cy = (int64_t)std::llround(std::floor(p.y * inv_eps));
+                const int64_t cz = (int64_t)std::llround(std::floor(p.z * inv_eps));
+                for (int64_t dx = -1; dx <= 1; dx++)
+                    for (int64_t dy = -1; dy <= 1; dy++)
+                        for (int64_t dz = -1; dz <= 1; dz++)
+                        {
+                            auto it = grid.find(cell_key{cx + dx, cy + dy, cz + dz});
+                            if (it == grid.end()) continue;
+                            for (int id : it->second)
+                            {
+                                const math::vec3v avg = sum_pos[(size_t)id] * ((vec_t)1 / (vec_t)counts[(size_t)id]);
+                                if (std::fabs(p.x - avg.x) <= weld_eps
+                                    && std::fabs(p.y - avg.y) <= weld_eps
+                                    && std::fabs(p.z - avg.z) <= weld_eps)
+                                {
+                                    sum_pos[(size_t)id] += p;
+                                    counts[(size_t)id]++;
+                                    return id;
+                                }
+                            }
+                        }
+                const int id = (int)sum_pos.size();
+                sum_pos.push_back(p);
+                counts.push_back(1);
+                grid[cell_key{cx, cy, cz}].push_back(id);
+                return id;
+            };
+
+            struct raw_face
+            {
+                std::vector<int> loop;
+                math::vec3v normal{};
+                bool cancelled = false;
+            };
+            std::vector<raw_face> faces;
+            std::map<std::vector<int>, std::vector<int>> face_groups;
+
+            for (const built_brush *brush : brushes)
+            {
+                for (const auto &f : brush->hulls[0].faces)
+                {
+                    const auto &pts = f.winding.points();
+                    if (pts.size() < 3) continue;
+                    std::vector<int> loop;
+                    loop.reserve(pts.size());
+                    for (const auto &p : pts)
+                    {
+                        const int vid = weld_vert(p);
+                        if (loop.empty() || loop.back() != vid)
+                            loop.push_back(vid);
+                    }
+                    if (loop.size() > 1 && loop.front() == loop.back()) loop.pop_back();
+                    if (loop.size() < 3) continue;
+                    std::vector<int> canon = loop;
+                    std::sort(canon.begin(), canon.end());
+                    canon.erase(std::unique(canon.begin(), canon.end()), canon.end());
+                    if (canon.size() < 3) continue;
+
+                    const math::vec3v n = result.planes[(size_t)f.planenum].normal;
+                    const int idx = (int)faces.size();
+                    faces.push_back({std::move(loop), n, false});
+                    face_groups[std::move(canon)].push_back(idx);
+                }
+            }
+
+            int cancelled_pairs = 0;
+            for (const auto &[canon, idxs] : face_groups)
+            {
+                (void)canon;
+                if (idxs.size() == 2)
+                {
+                    if (math::dot(faces[(size_t)idxs[0]].normal, faces[(size_t)idxs[1]].normal) < (vec_t)-0.999)
+                    {
+                        faces[(size_t)idxs[0]].cancelled = true;
+                        faces[(size_t)idxs[1]].cancelled = true;
+                        cancelled_pairs++;
+                    }
+                    else
+                    {
+                        logging::file("legacytrim: brush-sweep skipped (same-side dup face)\n");
+                        return false;
+                    }
+                }
+                else if (idxs.size() > 2)
+                {
+                    logging::file("legacytrim: brush-sweep skipped (non-manifold face count=%zu)\n", idxs.size());
+                    return false;
+                }
+            }
+
+            std::vector<math::vec3v> verts(sum_pos.size());
+            for (size_t i = 0; i < sum_pos.size(); i++)
+                verts[i] = sum_pos[i] * ((vec_t)1 / (vec_t)counts[i]);
+
+            std::vector<sweep_tri> clean_tris;
+            for (const auto &rf : faces)
+            {
+                if (rf.cancelled) continue;
+                for (size_t i = 1; i + 1 < rf.loop.size(); i++)
+                {
+                    int a = rf.loop[0], b = rf.loop[i], c = rf.loop[i + 1];
+                    if (a == b || b == c || c == a) continue;
+                    math::vec3v cr;
+                    math::cross(verts[(size_t)b] - verts[(size_t)a],
+                                verts[(size_t)c] - verts[(size_t)a], cr);
+                    const vec_t len = math::length(cr);
+                    if (len <= (vec_t)1e-6) continue;
+                    if (math::dot(cr, rf.normal) < 0)
+                    {
+                        std::swap(b, c);
+                        cr = -cr;
+                    }
+                    clean_tris.push_back({{a, b, c}, cr * ((vec_t)1 / len), len * (vec_t)0.5});
+                }
+            }
+            if (clean_tris.size() < 4) return false;
+
+            using edge_key = std::pair<int, int>;
+            std::map<edge_key, int> he_to_tri;
+            int dup_he = 0;
+            for (int t = 0; t < (int)clean_tris.size(); t++)
+                for (int i = 0; i < 3; i++)
+                {
+                    const int u = clean_tris[(size_t)t].v[i];
+                    const int v = clean_tris[(size_t)t].v[(i + 1) % 3];
+                    if (!he_to_tri.emplace(edge_key{u, v}, t).second) dup_he++;
+                }
+            int open_he = 0;
+            for (const auto &[ek, t] : he_to_tri)
+            {
+                (void)t;
+                if (he_to_tri.find(edge_key{ek.second, ek.first}) == he_to_tri.end()) open_he++;
+            }
+            if (dup_he > 0 || open_he > 0)
+            {
+                logging::file("legacytrim: brush-sweep skipped (dup=%d open=%d cancelled=%d tris=%zu verts=%zu)\n",
+                              dup_he, open_he, cancelled_pairs, clean_tris.size(), verts.size());
+                return false;
+            }
+
+            std::vector<uint8_t> visited(clean_tris.size(), 0);
+            for (int seed = 0; seed < (int)clean_tris.size(); seed++)
+            {
+                if (visited[(size_t)seed]) continue;
+                std::vector<sweep_tri> comp_tris;
+                std::vector<int> queue = {seed};
+                visited[(size_t)seed] = 1;
+                for (size_t q = 0; q < queue.size(); q++)
+                {
+                    const int t = queue[q];
+                    comp_tris.push_back(clean_tris[(size_t)t]);
+                    for (int i = 0; i < 3; i++)
+                    {
+                        const int u = clean_tris[(size_t)t].v[i];
+                        const int v = clean_tris[(size_t)t].v[(i + 1) % 3];
+                        const int nt = he_to_tri.at(edge_key{v, u});
+                        if (!visited[(size_t)nt])
+                        {
+                            visited[(size_t)nt] = 1;
+                            queue.push_back(nt);
+                        }
+                    }
+                }
+                sweep_component comp;
+                const char *fail_reason = "unknown";
+                if (!extract_sweep_component(verts, comp_tris, comp, fail_reason))
+                {
+                    logging::file("legacytrim: brush-sweep skipped (comp=%zu tris=%zu reason=%s)\n",
+                                  components.size(), comp_tris.size(), fail_reason);
+                    components.clear();
+                    return false;
+                }
+                components.push_back(std::move(comp));
+            }
+            logging::file("legacytrim: brush-sweep matched %zu components (cancelled %d shared faces, %zu exterior tris, %zu verts)\n",
+                          components.size(), cancelled_pairs, clean_tris.size(), verts.size());
+            return !components.empty();
+        }
+
+        direct_clip::tree build_ordered_sweep_hull(
+            const std::vector<sweep_component> &components,
+            const math::vec3v &half,
+            bool &ok)
+        {
+            ok = false;
+            direct_clip::tree tree;
+            if (components.empty()) return tree;
+
+            auto add_plane = [&](const math::vec3v &n_in, vec_t dist) -> int {
+                const math::vec3v n = sweep_snap_f32_normal(n_in);
+                const int id = (int)tree.planes.size();
+                tree.planes.push_back({n, dist});
+                return id;
+            };
+            auto emit = [&](int plane_id, int front, int back) -> int {
+                if (front == back) return front;
+                const int id = (int)tree.nodes.size();
+                tree.nodes.push_back({plane_id, front, back});
+                return id;
+            };
+            auto emit_plane = [&](const math::vec3v &n_in, vec_t dist, int front, int back) -> int {
+                if (front == back) return front;
+                return emit(add_plane(n_in, dist), front, back);
+            };
+
+            const math::vec3v unit_axes[3] = {
+                math::vec3v{1, 0, 0},
+                math::vec3v{0, 1, 0},
+                math::vec3v{0, 0, 1}
+            };
+
+            auto solve3 = [](const math::vec3v &n1, vec_t d1,
+                             const math::vec3v &n2, vec_t d2,
+                             const math::vec3v &n3, vec_t d3,
+                             math::vec3v &out) -> bool {
+                math::vec3v c23, c31, c12;
+                math::cross(n2, n3, c23);
+                const vec_t det = math::dot(n1, c23);
+                if (std::fabs(det) <= (vec_t)1e-6) return false;
+                math::cross(n3, n1, c31);
+                math::cross(n1, n2, c12);
+                out = (c23 * d1 + c31 * d2 + c12 * d3) * ((vec_t)1 / det);
+                return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
+            };
+
+            struct built_offset_comp
+            {
+                std::vector<std::vector<math::vec3v>> rings; // [N+1][K_off]
+                std::vector<direct_clip::plane> station_planes; // [N+1]: 0=start, N=end, 1..N-1=interior
+                math::bounding_box bounds;
+            };
+
+            auto build_offset_manifold = [&](const sweep_component &comp, built_offset_comp &out) -> bool {
+                const int K = comp.k;
+                const int N = (int)comp.strips.size();
+                if (N < 1 || K < 3) return false;
+
+                // Smooth outward strip normal at each (station s, strip k) by averaging
+                // incident segment triangles touching station s.
+                std::vector<std::vector<math::vec3v>> strip_n((size_t)(N + 1), std::vector<math::vec3v>((size_t)K));
+                for (int s = 0; s <= N; s++)
+                {
+                    for (int k = 0; k < K; k++)
+                    {
+                        math::vec3v sum{};
+                        int cnt = 0;
+                        auto accum_seg = [&](int seg) {
+                            const auto &pair = comp.strips[(size_t)seg][(size_t)k];
+                            for (int ti : pair.t)
+                            {
+                                sum += comp.tris[(size_t)ti].normal;
+                                cnt++;
+                            }
+                        };
+                        if (s > 0) accum_seg(s - 1);
+                        if (s < N) accum_seg(s);
+                        if (cnt == 0 || math::normalize(sum) <= (vec_t)1e-6) return false;
+                        strip_n[(size_t)s][(size_t)k] = sum;
+                    }
+                }
+
+                // Station slice planes (exact shared planes between adjacent segments;
+                // start/end shifted outward by Legacy n^2*half).
+                out.station_planes.resize((size_t)(N + 1));
+                {
+                    const math::vec3v n0 = sweep_snap_f32_normal(comp.start_normal);
+                    vec_t max_d0 = -std::numeric_limits<vec_t>::max();
+                    for (int v : comp.rings[0]) max_d0 = std::max(max_d0, math::dot(n0, comp.verts[(size_t)v]));
+                    out.station_planes[0] = {n0, max_d0 + sweep_legacy_offset(n0, half)};
+                }
+                {
+                    const math::vec3v nN = sweep_snap_f32_normal(comp.end_normal);
+                    vec_t max_dN = -std::numeric_limits<vec_t>::max();
+                    for (int v : comp.rings[(size_t)N]) max_dN = std::max(max_dN, math::dot(nN, comp.verts[(size_t)v]));
+                    out.station_planes[(size_t)N] = {nN, max_dN + sweep_legacy_offset(nN, half)};
+                }
+                for (int s = 1; s < N; s++)
+                {
+                    const math::vec3v ns = sweep_snap_f32_normal(comp.station_normals[(size_t)s]);
+                    math::vec3v ctr{};
+                    for (int v : comp.rings[(size_t)s]) ctr += comp.verts[(size_t)v];
+                    ctr = ctr * ((vec_t)1 / (vec_t)K);
+                    out.station_planes[(size_t)s] = {ns, math::dot(ns, ctr)};
+                }
+
+                // Determine consistent sharp-corner cap mode per corner index k across all stations:
+                // 0 = none (single miter corner), 1 = horizontal Minkowski wall (z-flip edge, |c|*half),
+                // 2 = symmetric convex bisector cap (x/y-flip edge, c^2*half).
+                std::vector<int> cap_mode((size_t)K, 0);
+                for (int k = 0; k < K; k++)
+                {
+                    const int kp = (k + K - 1) % K;
+                    bool all_sharp = true, all_zflip = true, all_xyflip = true;
+                    for (int s = 0; s <= N; s++)
+                    {
+                        const auto &na = strip_n[(size_t)s][(size_t)kp];
+                        const auto &nb = strip_n[(size_t)s][(size_t)k];
+                        if (math::dot(na, nb) >= (vec_t)0.5) { all_sharp = false; break; }
+                        const bool zf = (na.z * nb.z < (vec_t)-1e-4);
+                        const bool xyf = !zf && (na.x * nb.x < (vec_t)-1e-4 || na.y * nb.y < (vec_t)-1e-4);
+                        all_zflip &= zf;
+                        all_xyflip &= xyf;
+                    }
+                    if (!all_sharp) continue;
+                    if (all_zflip) cap_mode[(size_t)k] = 1;
+                    else if (all_xyflip) cap_mode[(size_t)k] = 2;
+                }
+
+                auto compute_cap_plane = [&](int s, int k, direct_clip::plane &cap) -> bool {
+                    const int kp = (k + K - 1) % K;
+                    const auto &na = strip_n[(size_t)s][(size_t)kp];
+                    const auto &nb = strip_n[(size_t)s][(size_t)k];
+                    const math::vec3v &v = comp.verts[(size_t)comp.rings[(size_t)s][(size_t)k]];
+                    math::vec3v t_dir = (s == 0) ? -out.station_planes[0].normal : out.station_planes[(size_t)s].normal;
+                    if (cap_mode[(size_t)k] == 1)
+                    {
+                        const vec_t denom = na.z - nb.z;
+                        if (std::fabs(denom) <= (vec_t)1e-6) return false;
+                        const vec_t alpha = -nb.z / denom;
+                        if (alpha <= (vec_t)1e-3 || alpha >= (vec_t)(1.0 - 1e-3)) return false;
+                        math::vec3v c = na * alpha + nb * ((vec_t)1 - alpha);
+                        if (math::normalize(c) <= (vec_t)1e-6) return false;
+                        cap = {c, math::dot(c, v) + sweep_minkowski_offset(c, half)};
+                        return true;
+                    }
+                    if (cap_mode[(size_t)k] == 2)
+                    {
+                        math::vec3v c = na + nb;
+                        c = c - t_dir * math::dot(c, t_dir);
+                        if (math::normalize(c) <= (vec_t)1e-6) return false;
+                        if (math::dot(c, na) <= (vec_t)1e-3 || math::dot(c, nb) <= (vec_t)1e-3) return false;
+                        cap = {c, math::dot(c, v) + sweep_legacy_offset(c, half)};
+                        return true;
+                    }
+                    return false;
+                };
+
+                // Disable any cap that doesn't genuinely trim the sharp corner on every station
+                for (int k = 0; k < K; k++)
+                {
+                    if (cap_mode[(size_t)k] == 0) continue;
+                    const int kp = (k + K - 1) % K;
+                    bool useful = true;
+                    for (int s = 0; s <= N; s++)
+                    {
+                        const auto &na = strip_n[(size_t)s][(size_t)kp];
+                        const auto &nb = strip_n[(size_t)s][(size_t)k];
+                        const math::vec3v &v = comp.verts[(size_t)comp.rings[(size_t)s][(size_t)k]];
+                        const vec_t da = math::dot(na, v) + sweep_legacy_offset(na, half);
+                        const vec_t db = math::dot(nb, v) + sweep_legacy_offset(nb, half);
+                        const auto &sp = out.station_planes[(size_t)s];
+                        direct_clip::plane cap;
+                        math::vec3v p_apex, p1, p2;
+                        if (!compute_cap_plane(s, k, cap)
+                            || !solve3(na, da, nb, db, sp.normal, sp.dist, p_apex)
+                            || !solve3(na, da, cap.normal, cap.dist, sp.normal, sp.dist, p1)
+                            || !solve3(cap.normal, cap.dist, nb, db, sp.normal, sp.dist, p2))
+                        { useful = false; break; }
+                        if (math::dot(cap.normal, p_apex) <= cap.dist + (vec_t)1e-2)
+                        { useful = false; break; }
+                    }
+                    if (!useful) cap_mode[(size_t)k] = 0;
+                }
+
+                // Construct exact shared offset cross-section rings[0..N][0..K_off-1]
+                out.rings.resize((size_t)(N + 1));
+                for (int s = 0; s <= N; s++)
+                {
+                    const auto &sp = out.station_planes[(size_t)s];
+                    for (int k = 0; k < K; k++)
+                    {
+                        const int kp = (k + K - 1) % K;
+                        const auto &na = strip_n[(size_t)s][(size_t)kp];
+                        const auto &nb = strip_n[(size_t)s][(size_t)k];
+                        const math::vec3v &v = comp.verts[(size_t)comp.rings[(size_t)s][(size_t)k]];
+                        const vec_t da = math::dot(na, v) + sweep_legacy_offset(na, half);
+                        const vec_t db = math::dot(nb, v) + sweep_legacy_offset(nb, half);
+                        if (cap_mode[(size_t)k] != 0)
+                        {
+                            direct_clip::plane cap;
+                            math::vec3v p1, p2;
+                            if (!compute_cap_plane(s, k, cap)
+                                || !solve3(na, da, cap.normal, cap.dist, sp.normal, sp.dist, p1)
+                                || !solve3(cap.normal, cap.dist, nb, db, sp.normal, sp.dist, p2))
+                                return false;
+                            out.rings[(size_t)s].push_back(p1);
+                            out.rings[(size_t)s].push_back(p2);
+                        }
+                        else
+                        {
+                            math::vec3v p;
+                            if (!solve3(na, da, nb, db, sp.normal, sp.dist, p))
+                                return false;
+                            out.rings[(size_t)s].push_back(p);
+                        }
+                    }
+                }
+
+                const int K_off = (int)out.rings[0].size();
+                if (K_off < 3) return false;
+
+                // Sanity check: every offset ring lies on the right side of adjacent station planes
+                // and preserves non-degenerate outward convex cross-section edges.
+                for (int s = 1; s < N; s++)
+                {
+                    const auto &sp = out.station_planes[(size_t)s];
+                    for (const auto &v : out.rings[(size_t)(s - 1)])
+                        if (math::dot(sp.normal, v) - sp.dist >= (vec_t)-1e-2) return false;
+                    for (const auto &v : out.rings[(size_t)(s + 1)])
+                        if (math::dot(sp.normal, v) - sp.dist <= (vec_t)1e-2) return false;
+                }
+                for (const auto &v : out.rings[1])
+                    if (math::dot(out.station_planes[0].normal, v) - out.station_planes[0].dist >= (vec_t)-1e-2) return false;
+                for (const auto &v : out.rings[(size_t)(N - 1)])
+                    if (math::dot(out.station_planes[(size_t)N].normal, v) - out.station_planes[(size_t)N].dist >= (vec_t)-1e-2) return false;
+
+                for (int s = 0; s <= N; s++)
+                {
+                    const auto &r = out.rings[(size_t)s];
+                    math::vec3v t_dir = (s == 0) ? -out.station_planes[0].normal : out.station_planes[(size_t)s].normal;
+                    for (int k = 0; k < K_off; k++)
+                    {
+                        const math::vec3v &p = r[(size_t)k];
+                        const math::vec3v &q = r[(size_t)((k + 1) % K_off)];
+                        if (math::length(q - p) <= (vec_t)1e-3) return false;
+                        math::vec3v out_n;
+                        math::cross(q - p, t_dir, out_n);
+                        if (math::normalize(out_n) <= (vec_t)1e-6) return false;
+                        for (int j = 0; j < K_off; j++)
+                        {
+                            if (j == k || j == (k + 1) % K_off) continue;
+                            if (math::dot(out_n, r[(size_t)j] - p) > (vec_t)0.25) return false;
+                        }
+                    }
+                }
+
+                out.bounds = math::bounding_box{};
+                for (const auto &r : out.rings)
+                    for (const auto &v : r) out.bounds.add(v);
+                return true;
+            };
+
+            std::vector<built_offset_comp> offset_comps(components.size());
+            for (size_t i = 0; i < components.size(); i++)
+            {
+                if (!build_offset_manifold(components[i], offset_comps[i]))
+                {
+                    logging::file("legacytrim: ordered sweep offset manifold failed on comp=%zu\n", i);
+                    return direct_clip::tree{};
+                }
+            }
+
+            auto build_component = [&](const built_offset_comp &comp) -> int {
+                const int N = (int)comp.rings.size() - 1;
+                const int K = (int)comp.rings[0].size();
+
+                auto build_leaf = [&](int s) -> int {
+                    const auto &a = comp.rings[(size_t)s];
+                    const auto &b = comp.rings[(size_t)(s + 1)];
+                    math::vec3v ctr{};
+                    for (int k = 0; k < K; k++) ctr += a[(size_t)k] + b[(size_t)k];
+                    ctr = ctr * ((vec_t)1 / (vec_t)(2 * K));
+
+                    int node = -2; // SOLID
+                    for (int k = 0; k < K; k++)
+                    {
+                        const int j = (k + 1) % K;
+                        math::vec3v p = a[(size_t)k];
+                        math::vec3v q = b[(size_t)k];
+                        math::vec3v r = b[(size_t)j];
+                        math::vec3v v = a[(size_t)j];
+
+                        // Match ramp_hulls.py twist crossover rule so ruled quads stay
+                        // silky-smooth under GoldSrc PM_FlyMove.
+                        math::vec3v nt;
+                        math::cross(q - p, r - p, nt);
+                        const vec_t nlen = math::length(nt);
+                        if (nlen <= (vec_t)1e-6) continue;
+                        if (math::dot(nt, ctr - p) > 0) nt = -nt;
+                        const vec_t twist = math::dot(nt, v - p);
+                        const bool shallow = std::fabs(twist) < (vec_t)0.06 * nlen;
+                        if ((shallow && twist < 0) || (!shallow && twist > 0))
+                        {
+                            std::swap(p, v);
+                            std::swap(q, r);
+                        }
+
+                        math::vec3v n1, n2;
+                        math::cross(q - p, r - p, n1);
+                        math::cross(r - p, v - p, n2);
+                        if (math::length(n1) <= (vec_t)1e-6 || math::length(n2) <= (vec_t)1e-6)
+                            continue;
+                        math::normalize(n1);
+                        math::normalize(n2);
+                        if (math::dot(n1, ctr - p) > 0) n1 = -n1;
+                        if (math::dot(n2, ctr - p) > 0) n2 = -n2;
+
+                        const vec_t bend = math::dot(n1, v - p);
+                        const vec_t bend2 = math::dot(n2, q - p);
+                        const math::vec3v sn1 = sweep_snap_f32_normal(n1);
+                        const vec_t d1 = math::dot(sn1, p);
+                        if (std::max(std::fabs(bend), std::fabs(bend2)) < (vec_t)1e-5
+                            && math::dot(n1, n2) > (vec_t)(1.0 - 1e-6))
+                        {
+                            node = emit_plane(sn1, d1, -1, node);
+                        }
+                        else
+                        {
+                            const math::vec3v sn2 = sweep_snap_f32_normal(n2);
+                            const vec_t d2 = math::dot(sn2, p);
+                            if (bend < 0)
+                            {
+                                node = emit_plane(sn2, d2, -1, node);
+                                node = emit_plane(sn1, d1, -1, node);
+                            }
+                            else
+                            {
+                                const int other = emit_plane(sn2, d2, -1, node);
+                                node = emit_plane(sn1, d1, other, node);
+                            }
+                        }
+                    }
+                    return node;
+                };
+
+                std::function<int(int, int)> divide = [&](int lo, int hi) -> int {
+                    if (hi == lo + 1) return build_leaf(lo);
+                    const int mid = (lo + hi) / 2;
+                    const auto &sp = comp.station_planes[(size_t)mid];
+                    const int front = divide(mid, hi);
+                    const int back = divide(lo, mid);
+                    return emit_plane(sp.normal, sp.dist, front, back);
+                };
+
+                int root = divide(0, N);
+                const auto &endp = comp.station_planes[(size_t)N];
+                root = emit_plane(endp.normal, endp.dist, -1, root);
+                const auto &startp = comp.station_planes[0];
+                root = emit_plane(startp.normal, startp.dist, -1, root);
+                return root;
+            };
+
+            // Exact offset-manifold bounds per component
+            std::vector<math::vec3v> lo(offset_comps.size()), hi(offset_comps.size());
+            for (size_t i = 0; i < offset_comps.size(); i++)
+            {
+                lo[i] = offset_comps[i].bounds.mins - math::vec3v{0.5, 0.5, 0.5};
+                hi[i] = offset_comps[i].bounds.maxs + math::vec3v{0.5, 0.5, 0.5};
+            }
+
+            std::function<int(std::vector<int>)> partition = [&](std::vector<int> ids) -> int {
+                if (ids.size() == 1) return build_component(offset_comps[(size_t)ids[0]]);
+                bool found = false;
+                int best_bal = std::numeric_limits<int>::max();
+                int best_axis = 0;
+                vec_t best_d = 0;
+                std::vector<int> best_left, best_right;
+                for (int axis = 0; axis < 3; axis++)
+                {
+                    std::vector<int> order = ids;
+                    std::sort(order.begin(), order.end(), [&](int a, int b) {
+                        return lo[(size_t)a][axis] < lo[(size_t)b][axis];
+                    });
+                    vec_t run_max = -std::numeric_limits<vec_t>::max();
+                    for (size_t i = 1; i < order.size(); i++)
+                    {
+                        run_max = std::max(run_max, hi[(size_t)order[i - 1]][axis]);
+                        const vec_t start = lo[(size_t)order[i]][axis];
+                        if (start > run_max + (vec_t)1)
+                        {
+                            const int bal = std::abs((int)(2 * i) - (int)order.size());
+                            if (bal < best_bal)
+                            {
+                                found = true;
+                                best_bal = bal;
+                                best_axis = axis;
+                                best_d = (run_max + start) * (vec_t)0.5;
+                                best_left.assign(order.begin(), order.begin() + (ptrdiff_t)i);
+                                best_right.assign(order.begin() + (ptrdiff_t)i, order.end());
+                            }
+                        }
+                    }
+                }
+                if (!found) return -99; // Overlapping expanded bounds -> fall back
+                const int front = partition(std::move(best_right));
+                const int back = partition(std::move(best_left));
+                if (front == -99 || back == -99) return -99;
+                return emit_plane(unit_axes[best_axis], best_d, front, back);
+            };
+
+            std::vector<int> all_ids(components.size());
+            for (size_t i = 0; i < components.size(); i++) all_ids[i] = (int)i;
+            const int head = partition(std::move(all_ids));
+            if (head == -99 || head < 0) return direct_clip::tree{};
+
+            tree.head = head;
+            tree.valid = true;
+            tree.mins = lo[0];
+            tree.maxs = hi[0];
+            for (size_t i = 1; i < components.size(); i++)
+                for (int a = 0; a < 3; a++)
+                {
+                    tree.mins[a] = std::min(tree.mins[a], lo[i][a]);
+                    tree.maxs[a] = std::max(tree.maxs[a], hi[i][a]);
+                }
+            compact_direct_tree(tree);
+            ok = tree.valid;
+            return tree;
+        }
+
         boundary_composition prepare_boundary_composition(
             const std::vector<triangle> &triangles,
             const std::vector<const built_brush *> &brushes,
@@ -2665,7 +3917,8 @@ namespace csg
             // entity remains eligible for the direct surface replacement.
             out.emplace_back();
             if (entity.entity_num == 0
-                && options.clip == clip_type::legacytrim)
+                && (options.clip == clip_type::legacytrim
+                    || options.clip == clip_type::legacytrim_exp))
                 continue;
 
             direct_clip::model &model = out.back();
@@ -2773,8 +4026,9 @@ namespace csg
                 continue;
             }
 
-            bool any = false, all = true;
-            const bool global_legacytrim = options.clip == clip_type::legacytrim;
+            bool any = false, all = true, all_exp = true;
+            const bool global_legacytrim = options.clip == clip_type::legacytrim
+                || options.clip == clip_type::legacytrim_exp;
             for (const auto &brush : entity.brushes)
             {
                 if (brush.contents == content::origin || brush.contents == content::bounding_box
@@ -2784,7 +4038,10 @@ namespace csg
                 {
                     if (brush.surface_legacytrim && brush.contents == content::solid
                         && !brush.hulls[0].faces.empty())
+                    {
                         any = true;
+                        all_exp &= brush.surface_legacytrim_exp;
+                    }
                     continue;
                 }
                 if (brush.contents != content::solid || brush.hulls[0].faces.empty()
@@ -2794,15 +4051,63 @@ namespace csg
                     continue;
                 }
                 any = true;
+                all_exp &= brush.surface_legacytrim_exp;
             }
             if (!any || !all) continue;
-            auto triangles = extract_triangles(result, entity, true);
-            if (triangles.empty()) continue;
             std::vector<const built_brush *> brushes;
             for (const auto &brush : entity.brushes)
                 if (brush.surface_legacytrim && brush.contents == content::solid && !brush.skipped
                     && !brush.hulls[0].faces.empty())
                     brushes.push_back(&brush);
+            if (brushes.empty()) continue;
+
+            // Opt-in legacytrim_exp fast path: exact zero-bevel ordered continuous
+            // sweep manifold hull directly from shared-face-cancelled brush faces.
+            // Default legacytrim stays strictly on prepare_boundary_composition.
+            std::vector<sweep_component> sweep_components;
+            bool sweep_ready = false;
+            std::vector<triangle> triangles;
+            if (all_exp)
+            {
+                sweep_ready = try_prepare_ordered_sweep_from_brushes(brushes, result, sweep_components);
+                if (!sweep_ready)
+                {
+                    triangles = extract_triangles(result, entity, true);
+                    if (triangles.empty()) continue;
+                    sweep_ready = try_prepare_ordered_sweep(triangles, sweep_components);
+                }
+            }
+            if (sweep_ready)
+            {
+                bool ok1 = false, ok3 = false;
+                auto fut1 = std::async(std::launch::async, [&sweep_components, &options, &ok1]() {
+                    return build_ordered_sweep_hull(sweep_components, options.hull_size[1][1], ok1);
+                });
+                auto fut3 = std::async(std::launch::async, [&sweep_components, &options, &ok3]() {
+                    return build_ordered_sweep_hull(sweep_components, options.hull_size[3][1], ok3);
+                });
+                direct_clip::tree h1 = fut1.get();
+                direct_clip::tree h3 = fut3.get();
+                if (ok1 && ok3 && h1.valid && h3.valid)
+                {
+                    model.hulls[1] = std::move(h1);
+                    model.hulls[2] = model.hulls[1];
+                    model.hulls[3] = std::move(h3);
+                    model.valid = true;
+                    size_t total_segs = 0;
+                    for (const auto &c : sweep_components) total_segs += c.strips.size();
+                    logging::file("legacytrim_exp: ordered sweep model %zu, %zu components (%zu segs), hull1 %zu nodes, hull3 %zu nodes\n",
+                                  out.size() - 1, sweep_components.size(), total_segs,
+                                  model.hulls[1].nodes.size(), model.hulls[3].nodes.size());
+                    continue;
+                }
+                logging::file("legacytrim_exp: ordered sweep hull build failed (ok1=%d ok3=%d), falling back to legacytrim\n", ok1 ? 1 : 0, ok3 ? 1 : 0);
+            }
+            if (triangles.empty())
+            {
+                triangles = extract_triangles(result, entity, true);
+                if (triangles.empty()) continue;
+            }
             // This is the reference path used by the Python legacytrim mode:
             // compose the continuous exterior boundary into whole-entity
             // convex terms, then expand those terms for each player hull.

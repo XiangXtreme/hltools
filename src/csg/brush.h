@@ -87,6 +87,7 @@ namespace csg
         precise,
         legacy,
         legacytrim,
+        legacytrim_exp,
     };
 
     struct brush_build_options
@@ -122,6 +123,8 @@ namespace csg
         // exterior surface tree.  Keep the implementation marker separate
         // from the public enum so local entity routing remains explicit.
         bool surface_legacytrim = false;
+        // Opt-in marker for legacytrim_exp ordered continuous sweep hulls.
+        bool surface_legacytrim_exp = false;
         bool skipped = false;
     };
 

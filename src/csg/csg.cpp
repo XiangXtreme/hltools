@@ -57,6 +57,8 @@ namespace csg
             out = clip_type::legacy;
         else if (str::iequals(value, "legacytrim"))
             out = clip_type::legacytrim;
+        else if (str::iequals(value, "legacytrim_exp"))
+            out = clip_type::legacytrim_exp;
         else
             return false;
         return true;
@@ -78,6 +80,8 @@ namespace csg
             return "legacy";
         case clip_type::legacytrim:
             return "legacytrim";
+        case clip_type::legacytrim_exp:
+            return "legacytrim_exp";
         case clip_type::inherit:
             return "inherit";
         default:
