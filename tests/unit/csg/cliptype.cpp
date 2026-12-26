@@ -322,6 +322,57 @@ suite("unit.csg.cliptype")
         expect(surface_contents(data.surface_clips[1].hulls[1], {-32, 32, 32}) == -1);
     }
 
+    test("cliptype.legacytrim keeps the air above a curved tetrahedral ramp clear")
+    {
+        const auto scratch = test_support::scratch_directory("csg_cliptype_curved_ramp");
+        const auto wad = (scratch / "textures.wad").string();
+        test_wad::write(wad, {"STONE"});
+        auto map = make_map(wad, "func_wall", "legacytrim");
+        map.brushes[0].entity_num = 0;
+        map.entities[0].num_brushes = 1;
+        map.entities[1].first_brush = 1;
+
+        // Five cross sections (ridge, left foot, right foot). Four consecutive
+        // points form one tetrahedron, three tetrahedra per stretch of ramp.
+        const math::vec3v points[] = {
+            {-5124.06, 93.65, -1217.84}, {-5312.49, 36.07, -1470.00}, {-4934.40, 147.01, -1470.00},
+            {-5187.66, 330.15, -1219.94}, {-5378.68, 281.88, -1472.09}, {-4995.61, 374.13, -1472.09},
+            {-5239.57, 569.48, -1222.03}, {-5432.73, 530.64, -1474.18}, {-5045.59, 603.99, -1474.18},
+            {-5279.69, 811.06, -1224.13}, {-5474.52, 781.74, -1476.28}, {-5084.25, 836.03, -1476.28},
+            {-5307.92, 1054.32, -1226.22}, {-5503.96, 1034.57, -1478.37}, {-5111.50, 1069.68, -1478.37},
+        };
+        for (int i = 0; i < 12; ++i)
+        {
+            csg::map_brush brush;
+            brush.entity_num = 1;
+            brush.first_side = (int)map.sides.size();
+            brush.num_sides = 4;
+            const auto *p = points + i;
+            add_side(map, p[0], p[2], p[1]);
+            add_side(map, p[0], p[3], p[2]);
+            add_side(map, p[0], p[1], p[3]);
+            add_side(map, p[1], p[2], p[3]);
+            map.brushes.push_back(brush);
+        }
+        map.entities[1].num_brushes = (int)map.brushes.size() - 1;
+        csg::csg_options options;
+        options.wad.map_path = wad;
+        options.wad.wad_textures = true;
+        const auto data = csg::build_intermediate_data(csg::run_csg(std::move(map), options), options.brush);
+        require(data.surface_clips.size() == 2);
+        for (int hull : {1, 3})
+        {
+            const auto &tree = data.surface_clips[1].hulls[hull];
+            require(tree.valid);
+            // A narrow vertical sliver near the second section used to
+            // extend the foot of the ramp into empty space above it.
+            expect(surface_contents(tree, {-4988.65, 373.63, -1470}) == -2);
+            expect(surface_contents(tree, {-4988.65, 373.63, -1450}) == (hull == 1 ? -2 : -1));
+            for (int z = -1430; z <= -1250; z += 30)
+                expect(surface_contents(tree, {-4988.65, 373.63, (vec_t)z}) == -1);
+        }
+    }
+
     test("cliptype.legacytrim bounds thin roof ends for standing and ducked hulls")
     {
         const auto scratch = test_support::scratch_directory("csg_cliptype_thin_roof");

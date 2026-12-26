@@ -337,15 +337,23 @@ namespace csg
         struct plane_table
         {
             std::vector<direct_clip::plane> values;
+            // A boundary closure already has precise vertex/plane membership.
+            // Keep that topology through the tree instead of welding nearby
+            // faces with the looser tolerances used for studio triangles.
+            bool boundary = false;
+
+            vec_t split_epsilon() const { return boundary ? boundary_clip_epsilon : fragment_epsilon; }
 
             int add(math::vec3v normal, vec_t dist)
             {
                 math::normalize(normal);
+                const vec_t normal_tol = boundary ? (vec_t)1e-10 : plane_normal_tolerance;
+                const vec_t dist_tol = boundary ? boundary_plane_epsilon : plane_dist_tolerance;
                 for (int i = 0; i < (int)values.size(); i++)
                 {
                     const auto &p = values[(size_t)i];
-                    if (math::length(normal - p.normal) <= plane_normal_tolerance
-                        && std::fabs(dist - p.dist) <= plane_dist_tolerance)
+                    if (math::length(normal - p.normal) <= normal_tol
+                        && std::fabs(dist - p.dist) <= dist_tol)
                         return i;
                 }
                 values.push_back({normal, dist});
@@ -566,7 +574,7 @@ namespace csg
         bool boundary_geometric_edge(const point_list &vertices, size_t a, size_t b);
 
         void merge_vertices(point_list &vertices, std::vector<fragment_plane_mask> &incidence,
-                            fragment_split_scratch &scratch)
+                            fragment_split_scratch &scratch, vec_t snap)
         {
             auto &new_vertices = scratch.merged_vertices;
             auto &new_incidence = scratch.merged_incidence;
@@ -574,7 +582,6 @@ namespace csg
             new_incidence.clear();
             new_vertices.reserve(vertices.size());
             new_incidence.reserve(incidence.size());
-            constexpr vec_t snap = (vec_t)1e-5;
             for (size_t i = 0; i < vertices.size(); i++)
             {
                 size_t found = new_vertices.size();
@@ -607,6 +614,7 @@ namespace csg
                                              const std::vector<vec_t> &side,
                                              fragment_split_scratch &scratch)
         {
+            const vec_t epsilon = planes.split_epsilon();
             auto &edges = scratch.crossing_edges;
             edges.clear();
             auto &indices = scratch.face_indices;
@@ -614,8 +622,8 @@ namespace csg
             auto &hull = scratch.face_hull;
 
             auto crosses = [&](size_t a, size_t b) {
-                return (side[a] < -fragment_epsilon && side[b] > fragment_epsilon)
-                       || (side[b] < -fragment_epsilon && side[a] > fragment_epsilon);
+                return (side[a] < -epsilon && side[b] > epsilon)
+                       || (side[b] < -epsilon && side[a] > epsilon);
             };
 
             for (size_t word_index = 0; word_index < input.sides.size(); word_index++)
@@ -637,8 +645,8 @@ namespace csg
                         if (!fragment_mask_test(input.incidence[k], face_pid))
                             continue;
                         indices.push_back(k);
-                        has_neg |= side[k] < -fragment_epsilon;
-                        has_pos |= side[k] > fragment_epsilon;
+                        has_neg |= side[k] < -epsilon;
+                        has_pos |= side[k] > epsilon;
                     }
                     if (!has_neg || !has_pos || indices.size() < 3)
                         continue;
@@ -725,6 +733,7 @@ namespace csg
                             std::vector<fragment> &front_out,
                             std::vector<fragment> &back_out)
         {
+            const vec_t epsilon = planes.split_epsilon();
             auto &side = scratch.side;
             side.resize(input.vertices.size());
             vec_t minv = std::numeric_limits<vec_t>::max();
@@ -735,11 +744,11 @@ namespace csg
                 minv = std::min(minv, side[i]);
                 maxv = std::max(maxv, side[i]);
             }
-            if (maxv <= fragment_epsilon || minv >= -fragment_epsilon)
+            if (maxv <= epsilon || minv >= -epsilon)
             {
                 if (fragment_mask_test(input.sides, pid))
                     fragment_mask_set(input.used, pid);
-                if (maxv <= fragment_epsilon)
+                if (maxv <= epsilon)
                     back_out.push_back(std::move(input));
                 else
                     front_out.push_back(std::move(input));
@@ -752,9 +761,9 @@ namespace csg
             pos_indices.clear();
             for (size_t i = 0; i < input.vertices.size(); i++)
             {
-                if (side[i] < -fragment_epsilon)
+                if (side[i] < -epsilon)
                     neg_indices.push_back(i);
-                else if (side[i] > fragment_epsilon)
+                else if (side[i] > epsilon)
                     pos_indices.push_back(i);
             }
 
@@ -785,16 +794,17 @@ namespace csg
                 out.incidence.reserve(input.vertices.size() + cut_incidence.size());
                 for (size_t i = 0; i < input.vertices.size(); i++)
                 {
-                    bool keep = which == 0 ? side[i] >= -fragment_epsilon : side[i] <= fragment_epsilon;
+                    bool keep = which == 0 ? side[i] >= -epsilon : side[i] <= epsilon;
                     if (!keep) continue;
                     out.vertices.push_back(input.vertices[i]);
                     out.incidence.push_back(input.incidence[i]);
-                    if (std::fabs(side[i]) <= fragment_epsilon)
+                    if (std::fabs(side[i]) <= epsilon)
                         fragment_mask_set(out.incidence.back(), pid);
                 }
                 out.vertices.insert(out.vertices.end(), cuts.begin(), cuts.end());
                 out.incidence.insert(out.incidence.end(), cut_incidence.begin(), cut_incidence.end());
-                merge_vertices(out.vertices, out.incidence, scratch);
+                merge_vertices(out.vertices, out.incidence, scratch,
+                               planes.boundary ? polygon_point_epsilon : (vec_t)1e-5);
                 out.sides.assign(input.sides.size(), 0);
                 for (size_t word_index = 0; word_index < input.sides.size(); word_index++)
                 {
@@ -806,7 +816,11 @@ namespace csg
                         int count = 0;
                         for (const auto &inc : out.incidence)
                             count += fragment_mask_test(inc, old) ? 1 : 0;
-                        if (count >= 3) fragment_mask_set(out.sides, old);
+                        // A thin clipped face can collapse to an edge or point.
+                        // It still constrains the solid leaf. Crossing-edge
+                        // collection independently requires a polygon.
+                        if (count >= 3 || (planes.boundary && count > 0))
+                            fragment_mask_set(out.sides, old);
                         bits &= bits - 1;
                     }
                 }
@@ -820,6 +834,7 @@ namespace csg
                        std::vector<direct_clip::node> &nodes,
                        build_tree_scratch &scratch, int depth = 0)
         {
+            const vec_t epsilon = planes.split_epsilon();
             int root = -1;
             int parent_idx = -1;
             bool parent_front = false;
@@ -907,8 +922,8 @@ namespace csg
                             vec_t x = math::dot(v, p.normal) - p.dist;
                             minv = std::min(minv, x); maxv = std::max(maxv, x);
                         }
-                        if (maxv <= fragment_epsilon) back++;
-                        else if (minv >= -fragment_epsilon) front++;
+                        if (maxv <= epsilon) back++;
+                        else if (minv >= -epsilon) front++;
                         else cut++;
                     }
                     int score = 3 * cut + std::abs(front - back);
@@ -2241,6 +2256,7 @@ namespace csg
                     + p.normal.z * p.normal.z * half.z;
 
             plane_table output_planes;
+            output_planes.boundary = true;
             std::vector<fragment> fragments;
             for (const auto &term : terms)
             {
@@ -2262,13 +2278,14 @@ namespace csg
                 fragment f;
                 f.vertices = poly->vertices;
                 f.incidence.resize(f.vertices.size());
-                for (const auto &p : term_planes)
+                for (int member : members)
                 {
+                    const auto &p = term_planes[(size_t)member];
                     if (!boundary_supporting_plane(*poly, p)) continue;
                     const int pid = output_planes.add(p.normal, p.dist);
                     int count = 0;
                     for (size_t i = 0; i < f.vertices.size(); i++)
-                        if (std::fabs(math::dot(f.vertices[i], p.normal) - p.dist) <= fragment_epsilon * 10)
+                        if (boundary_incidence_contains(poly->incidence[i], member))
                         {
                             fragment_mask_set(f.incidence[i], pid);
                             count++;
